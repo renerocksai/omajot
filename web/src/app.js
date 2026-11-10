@@ -6,7 +6,7 @@ import { renderMarkdown, toggleTaskEdit, escapeHtml, plainSnippet } from './mark
 import { Attachments } from './attach.js'
 import { icon } from './icons.js'
 import { qrSvg } from './qr.js'
-import { attachPull } from './pull.js'
+import { attachPull, settleWithin } from './pull.js'
 import { storageState, askPersist, persistPrompts, storageText } from './storage.js'
 import { notesFor, sections, tagCounts, folderTree, folderCounts, syncLine, shortDate } from './model.js'
 
@@ -579,7 +579,11 @@ function wire() {
     if ((e.metaKey || e.ctrlKey) && e.altKey && e.key.toLowerCase() === 'n') { e.preventDefault(); newNote() }
   })
   addEventListener('pagehide', () => replica.flushOps())
-  document.addEventListener('visibilitychange', () => { if (document.hidden) replica.flushOps() })
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) replica.flushOps()
+    else replica.sync.resume()
+  })
+  addEventListener('pageshow', (e) => { if (e.persisted) replica.sync.resume() })
   addEventListener('online', () => replica.sync.online())
   addEventListener('offline', () => replica.sync.offline())
   matchMedia('(max-width: 759px)').addEventListener('change', () => setMode(state.mode))
@@ -719,10 +723,11 @@ async function main() {
   document.body.append(indicator)
   const refresh = async (show) => {
     show('Syncing…')
-    await replica.sync.kick().catch(() => {})
-    const reg = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration().catch(() => null) : null
+    await replica.flushed()
+    await replica.sync.resume()
+    const reg = 'serviceWorker' in navigator ? await settleWithin(navigator.serviceWorker.getRegistration()) : null
     if (reg) {
-      await reg.update().catch(() => {})
+      await settleWithin(reg.update())
       if (reg.installing || reg.waiting) {
         show('Updating omajot…')
         navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), { once: true })
@@ -730,7 +735,7 @@ async function main() {
         return
       }
     }
-    show(navigator.onLine ? 'Up to date' : 'Offline: synced when back online')
+    show(syncLine(replica.sync).text)
   }
   for (const el of app.querySelectorAll('.notes.scroll, .folders.scroll')) attachPull(el, indicator, refresh)
 

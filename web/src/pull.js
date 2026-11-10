@@ -5,6 +5,18 @@
 // How far (px) the finger must travel down from the top of the list.
 export const PULL_THRESHOLD = 70
 
+// Service-worker update checks can hang on the same disconnected network as
+// sync. They must not leave the pull gesture disabled until the app restarts.
+export async function settleWithin(promise, ms = 5000) {
+  let timer
+  try {
+    return await Promise.race([promise.catch(() => undefined),
+      new Promise(resolve => { timer = setTimeout(resolve, ms) })])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 // The phase for a pull of `dy` px that started with the list at its top.
 export function pullPhase(atTop, dy) {
   if (!atTop || dy <= 8) return 'idle'

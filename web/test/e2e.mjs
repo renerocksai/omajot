@@ -255,6 +255,53 @@ try {
   await desktop.click('.status-modal [data-cancel]')
   await wait(desktop, () => !document.querySelector('.status-modal'))
 
+  step('phone: a hung upload releases pull-to-refresh and foreground resume preserves the edit')
+  await phone.evaluate(() => document.querySelector('.toolbar [data-act="mode"]').click())
+  await wait(phone, () => document.querySelector('.app').dataset.mode === 'edit')
+  await phone.evaluate(() => {
+    const sync = window.omajot.replica.sync
+    const fetch = sync.fetch
+    window.holdUpload = true
+    window.heldUploads = 0
+    sync.requestTimeoutMs = 10000
+    sync.fetch = (url, init) => {
+      if (window.holdUpload && init?.method === 'POST') {
+        window.heldUploads++
+        return new Promise(() => {}) // model a suspended phone transport, even ignoring abort
+      }
+      return fetch(url, init)
+    }
+  })
+  await phone.click('.cm-content')
+  await phone.keyboard.down('Control')
+  await phone.keyboard.press('End')
+  await phone.keyboard.up('Control')
+  await phone.keyboard.type('\nResume regression item')
+  await wait(phone, () => window.heldUploads > 0 && window.omajot.replica.sync.pending > 0)
+  await phone.evaluate(() => document.querySelector('.p-editor .back').click())
+  await view(phone, 'list')
+  await phone.evaluate(() => { window.omajot.replica.sync.requestTimeoutMs = 200 })
+  const retryBox = await phone.$eval('.notes.scroll', el => { const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + 40 } })
+  await phone.touchscreen.touchStart(retryBox.x, retryBox.y)
+  for (let dy = 10; dy <= 120; dy += 10) await phone.touchscreen.touchMove(retryBox.x, retryBox.y + dy)
+  await phone.touchscreen.touchEnd()
+  await wait(phone, () => document.querySelector('.ptr').textContent.startsWith('Offline'))
+  assert.ok(await phone.evaluate(async () => (await window.omajot.replica.store.listOutbox()).length > 0), 'offline edit stays durable')
+  await phone.evaluate(() => {
+    window.holdUpload = false
+    window.omajot.replica.sync.requestTimeoutMs = 15000
+    document.dispatchEvent(new Event('visibilitychange')) // foregrounded while navigator.onLine stayed true
+  })
+  await settled(phone)
+  await wait(desktop, () => window.omajot.editor.view.state.doc.toString().includes('Resume regression item'))
+  assert.equal((await editorText(desktop)).split('Resume regression item').length - 1, 1, 'the recovered edit appears exactly once')
+  await wait(phone, () => !document.querySelector('.ptr').classList.contains('on'))
+  await phone.touchscreen.touchStart(retryBox.x, retryBox.y)
+  for (let dy = 10; dy <= 120; dy += 10) await phone.touchscreen.touchMove(retryBox.x, retryBox.y + dy)
+  await phone.touchscreen.touchEnd()
+  await wait(phone, () => document.querySelector('.ptr').textContent === 'Up to date')
+  await shot(phone, 'phone-sync-recovered')
+
   step('hub goes away: the phone reloads offline from the service worker')
   await phone.evaluate(() => navigator.serviceWorker.ready)
   await phone.reload()

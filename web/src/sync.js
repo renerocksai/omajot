@@ -10,10 +10,11 @@ export const PAGE_LIMIT = 500
 export const CHUNK = 1024 * 1024 // hub request bodies are capped at 1 MiB
 const BACKOFF_MS = [1000, 2000, 5000, 10000, 30000]
 const SAFETY_PULL_MS = 60000
+export const REQUEST_TIMEOUT_MS = 15000
 
 export class SyncClient {
   constructor({ store, replica, ingest, base = '', fetch: f, EventSource: ES, setTimeout: st, clearTimeout: ct,
-    onState = () => {}, onError = () => {}, log = () => {} }) {
+    onState = () => {}, onError = () => {}, log = () => {}, requestTimeoutMs = REQUEST_TIMEOUT_MS }) {
     this.store = store
     this.replica = replica
     this.ingest = ingest // (opsJson) => void; routes engine events to the UI
@@ -37,6 +38,8 @@ export class SyncClient {
     this.timer = null
     this.es = null
     this.esTimer = null
+    this.requestTimeoutMs = requestTimeoutMs
+    this.cancelRequest = null
   }
 
   async start() {
@@ -51,7 +54,13 @@ export class SyncClient {
   stop() {
     this.running = false
     if (this.timer) this.clearTimeout(this.timer)
+    this.cancelRequest?.()
+    this.closeDoorbell()
+  }
+
+  closeDoorbell() {
     if (this.esTimer) this.clearTimeout(this.esTimer)
+    this.esTimer = null
     if (this.es) this.es.close()
     this.es = null
   }
@@ -89,8 +98,7 @@ export class SyncClient {
         this.again = false
         await this.cycle()
       } while (this.again && this.running)
-      this.cycling = null
-    })()
+    })().finally(() => { this.cycling = null })
     return this.cycling
   }
 
@@ -101,7 +109,8 @@ export class SyncClient {
       await this.push()
       await this.pull()
       this.failures = 0
-      this.setState(this.conflicted ? 'conflict' : this.esOpen() || !this.ES ? 'online' : 'connecting')
+      // A completed HTTP cycle proves synchronization; SSE is only a doorbell.
+      this.setState(this.conflicted ? 'conflict' : 'online')
       this.schedule(SAFETY_PULL_MS)
     } catch (e) {
       this.failures++
@@ -111,8 +120,36 @@ export class SyncClient {
     }
   }
 
+  // Bound the response body as well as the initial headers. A suspended phone
+  // can leave either pending forever. Race explicitly: even a fetch that fails
+  // to reject on abort must release the cycle, without acknowledging its outbox.
+  async request(path, init) {
+    const controller = new AbortController()
+    let timer, cancel
+    const deadline = new Promise((_, reject) => {
+      cancel = () => {
+        reject(new Error('sync request interrupted; queued edits are kept'))
+        controller.abort()
+      }
+      timer = this.setTimeout(() => {
+        reject(new Error('sync request timed out; queued edits are kept'))
+        controller.abort()
+      }, this.requestTimeoutMs)
+    })
+    this.cancelRequest = cancel
+    try {
+      return await Promise.race([deadline, (async () => {
+        const res = await this.fetch(this.base + path, { cache: 'no-store', ...init, signal: controller.signal })
+        return { ok: res.ok, status: res.status, body: await res.text() }
+      })()])
+    } finally {
+      this.clearTimeout(timer)
+      if (this.cancelRequest === cancel) this.cancelRequest = null
+    }
+  }
+
   async api(path, init) {
-    const res = await this.fetch(this.base + path, { cache: 'no-store', ...init })
+    const res = await this.request(path, init)
     if (!res.ok && res.status !== 201) {
       const err = new Error(`${init?.method || 'GET'} ${path}: HTTP ${res.status}`)
       err.status = res.status
@@ -139,12 +176,12 @@ export class SyncClient {
     const total = blob.size
     let offset = 0
     for (let guard = 0; guard < 4 * Math.ceil(total / CHUNK) + 8; guard++) {
-      const res = await this.fetch(`${this.base}api/blobs/${name}?offset=${offset}&total=${total}`, {
+      const res = await this.request(`api/blobs/${name}?offset=${offset}&total=${total}`, {
         method: 'PUT', cache: 'no-store', body: blob.slice(offset, offset + CHUNK),
         headers: { 'Content-Type': 'application/octet-stream' } })
       if (res.status === 200 || res.status === 201) return
       if (res.status === 202 || res.status === 409) {
-        const { received } = await res.json()
+        const { received } = JSON.parse(res.body)
         if (typeof received !== 'number' || received < 0 || received > total) throw new Error(`blob ${name}: bad received ${received}`)
         offset = received
         continue
@@ -167,10 +204,10 @@ export class SyncClient {
     for (;;) {
       const [batch] = await this.store.listOutbox()
       if (!batch) break
-      const res = await this.fetch(this.base + 'api/batches', { method: 'POST', cache: 'no-store', body: JSON.stringify(batch),
+      const res = await this.request('api/batches', { method: 'POST', cache: 'no-store', body: JSON.stringify(batch),
         headers: { 'Content-Type': 'application/json' } })
       if (res.status === 409) {
-        const detail = await res.text().catch(() => '')
+        const detail = res.body
         this.conflict('push/' + batch.bseq, `Sync conflict: the hub refused change batch ${batch.bseq} (${detail.slice(0, 120)}). `
           + 'Your edits are kept on this device.')
         this.conflicted = true
@@ -181,7 +218,7 @@ export class SyncClient {
         err.status = res.status
         throw err
       }
-      const { seq, head } = await res.json()
+      const { seq, head } = JSON.parse(res.body)
       await this.store.deleteOutbox(batch.bseq)
       this.pending = Math.max(0, this.pending - 1)
       if (head > this.head) this.head = head
@@ -193,7 +230,7 @@ export class SyncClient {
   async pull() {
     for (;;) {
       const res = await this.api(`api/batches?after=${this.cursor}&limit=${PAGE_LIMIT}`)
-      const page = await res.json()
+      const page = JSON.parse(res.body)
       if (page.head < this.cursor) {
         this.conflict('behind/' + page.head, `Sync conflict: the hub has fewer changes (${page.head}) than this device `
           + `has seen (${this.cursor}); it may have been reset. Your notes are kept on this device.`)
@@ -237,24 +274,27 @@ export class SyncClient {
 
   openDoorbell() {
     if (!this.ES || !this.running) return
+    this.closeDoorbell()
     const es = new this.ES(this.base + 'api/events')
     this.es = es
     es.addEventListener('head', (e) => {
+      if (this.es !== es || !this.running) return
       let head = 0
       try { head = JSON.parse(e.data).head } catch { head = parseInt(e.lastEventId, 10) || 0 }
       if (head > this.head) this.head = head
       if (head > this.cursor) this.schedule(0)
-      else this.setState('online')
+      else if (!this.failures && !this.conflicted) this.setState('online')
     })
     es.onopen = () => {
-      if (this.failures === 0) this.setState('online')
+      if (this.es === es && this.running && !this.failures && !this.conflicted) this.setState('online')
     }
     es.onerror = () => {
+      if (this.es !== es || !this.running) return
       // The hub ends streams before its deadline; the browser reconnects on
       // its own (readyState 0). A closed stream (e.g. a 403) needs a new one.
       if (es.readyState === 2) {
         this.es = null
-        this.setState(this.failures ? 'offline' : 'connecting')
+        if (this.failures) this.setState('offline')
         this.esTimer = this.setTimeout(() => this.openDoorbell(), BACKOFF_MS[Math.min(this.failures, BACKOFF_MS.length - 1)])
       }
     }
@@ -262,12 +302,22 @@ export class SyncClient {
 
   // Browser connectivity hints.
   online() {
+    return this.resume()
+  }
+
+  // A foregrounded PWA may still have a dead Wi-Fi/Tailscale request and SSE
+  // connection. Abort only the transport; its durable batch is retried as-is.
+  resume() {
+    if (!this.running) return Promise.resolve()
     this.failures = 0
-    if (!this.es) this.openDoorbell()
-    this.schedule(0)
+    this.cancelRequest?.()
+    this.openDoorbell()
+    return this.kick()
   }
 
   offline() {
+    this.cancelRequest?.()
+    this.closeDoorbell()
     this.setState('offline')
   }
 }

@@ -112,6 +112,12 @@ function escapeText(s) {
   return s.replace(/([\\`*_\[\]])/g, '\\$1')
 }
 
+// Use a longer delimiter than any example inside the pasted code.
+function codeTicks(code, min) {
+  for (const match of code.matchAll(/`+/g)) min = Math.max(min, match[0].length + 1)
+  return '`'.repeat(min)
+}
+
 function inlineOf(node, ctx) {
   if (node.text !== undefined) {
     if (ctx.pre) return node.text
@@ -140,8 +146,9 @@ function inlineOf(node, ctx) {
     case 'code': case 'kbd': case 'samp': case 'tt': {
       if (ctx.pre) return kids()
       const raw = textOf(node)
-      const ticks = raw.includes('`') ? '``' : '`'
-      return raw ? ticks + (ticks.length > 1 ? ' ' + raw + ' ' : raw) + ticks : ''
+      const ticks = codeTicks(raw, 1)
+      const pad = /^`|`$|^ .*\S.* $/.test(raw) ? ' ' : ''
+      return raw ? ticks + pad + raw + pad + ticks : ''
     }
     case 'b': case 'strong': {
       const f = styleFlags(node)
@@ -164,6 +171,7 @@ function inlineOf(node, ctx) {
 
 function textOf(node) {
   if (node.text !== undefined) return node.text
+  if (node.tag === 'br') return '\n'
   return node.children.map(textOf).join('')
 }
 
@@ -205,7 +213,7 @@ function blockOf(node, ctx) {
     case 'hr': return '---'
     case 'pre': {
       const code = textOf(node).replace(/\n$/, '')
-      const fence = code.includes('```') ? '~~~' : '```'
+      const fence = codeTicks(code, 3)
       const cls = node.children.find(c => c.tag === 'code')?.attrs.class || node.attrs.class || ''
       const lang = /language-([\w+-]+)/.exec(cls)?.[1] || ''
       return fence + lang + '\n' + code + '\n' + fence
@@ -222,7 +230,7 @@ function blockOf(node, ctx) {
 
 function listOf(node, ctx) {
   const ordered = node.tag === 'ol'
-  let n = parseInt(node.attrs.start || '1', 10) || 1
+  let n = /^\d{1,9}$/.test(node.attrs.start) ? Number(node.attrs.start) : 1
   const items = []
   for (const li of node.children) {
     if (li.tag !== 'li') {
@@ -233,7 +241,7 @@ function listOf(node, ctx) {
     const blocks = blocksOf(li, ctx)
     let body = blocks.join('\n').replace(/^\s+/, '')
     // A checkbox rendered first becomes a task marker.
-    body = body.replace(/^\\?\[([ x])\\?\]\s*/, (_, c) => `[${c}] `)
+    body = body.replace(/^\\?\[([ xX])\\?\]([ \t]+|(?=\n|$))/, (_, c, space) => `[${c}]` + (space ? ' ' : ''))
     const pad = ' '.repeat(marker.length)
     items.push(marker + body.split('\n').map((l, i) => (i === 0 || !l ? l : pad + l)).join('\n'))
   }
@@ -267,7 +275,9 @@ export function htmlToMarkdown(html) {
   const frag = /<!--StartFragment-->([\s\S]*?)<!--EndFragment-->/.exec(html)
   const root = parseHtml(frag ? frag[1] : html)
   const body = findBody(root)
-  return blocksOf(body, { pre: false }).join('\n\n').replace(/\n{3,}/g, '\n\n').trim()
+  // Block conversion already trims ordinary text. Global whitespace cleanup
+  // would remove blank code lines and the space in a final empty list item.
+  return blocksOf(body, { pre: false }).join('\n\n')
 }
 
 function findBody(node) {

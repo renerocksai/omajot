@@ -57,3 +57,16 @@ test('dataImageRefs finds data: images', () => {
   const refs = dataImageRefs('a ![x](data:image/png;base64,AAAA) b ![y](https://e.com/y.png)')
   assert.deepEqual(refs.map(r => r.alt), ['x'])
 })
+
+test('pasting code keeps internal blank lines, line breaks and literal delimiters', () => {
+  const block = '<pre><code class="language-md">one<br><br><br>four\n~~~\n```\n</code></pre>'
+  assert.equal(htmlToMarkdown(block), '````md\none\n\n\nfour\n~~~\n```\n````')
+  assert.equal(htmlToMarkdown('<p>x <code>foo `` bar</code> text</p>'), 'x ```foo `` bar``` text')
+  assert.equal(htmlToMarkdown('<p>x <code>`a`</code></p>'), 'x `` `a` ``')
+})
+
+test('pasting lists preserves group boundaries, nested tasks, literal brackets and empty items', () => {
+  const html = '<ol start="0"><li>zero</li><li>one</li></ol>'
+    + '<ul><li><input type="checkbox" checked><ul><li>nested</li></ul></li><li>[x]ray</li><li></li></ul>'
+  assert.equal(htmlToMarkdown(html), '0. zero\n1. one\n\n- [x]\n  - nested\n- \\[x\\]ray\n- ')
+})

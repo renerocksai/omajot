@@ -5,7 +5,11 @@
 // `node --test tests/` covers them. Positions are UTF-16 code units, the same
 // units QString, JS strings and the daemon protocol use (docs/PROTOCOL.md §1).
 
-import { renderMarkdown, plainSnippet as markdownPlainSnippet } from "./web/src/markdown.js"
+import { previewAttachmentImages, attachmentName, fencedLineIndices, renderMarkdown, plainSnippet as markdownPlainSnippet } from "./web/src/markdown.js"
+import { continueListLine, listPrefix, pasteListAtMarker, removeListPrefix } from "./web/src/list.js"
+import { displayText, sourceEdit, displayEdit, displayOffset, sourceOffset } from "./web/src/newlines.js"
+import { wrapSelection } from "./web/src/format.js"
+export { wrapSelection, displayText, sourceEdit, displayEdit, displayOffset, sourceOffset }
 
 export const PLUGIN_ID = "io.github.renerocksai.omajot"
 // No built-in hub: each user runs their own. "" = let the daemon use its config.
@@ -331,7 +335,7 @@ export function newDoc(note, text, seq, pseq) {
 }
 
 function coalesces(prev, entry, nowMs) {
-  if (!prev || prev.stale || nowMs - prev.at > UNDO_COALESCE_MS) return false
+  if (!prev || prev.stale || prev.isolated || entry.isolated || nowMs - prev.at > UNDO_COALESCE_MS) return false
   const typing = prev.removed === "" && entry.removed === "" && entry.inserted.length >= 1
     && entry.inserted.length <= 2 && prev.inserted.length > 0
     && entry.pos === prev.pos + prev.inserted.length
@@ -342,8 +346,8 @@ function coalesces(prev, entry, nowMs) {
   return typing || erasing
 }
 
-function recordUndo(doc, edit, removed, nowMs) {
-  const entry = { pos: edit.pos, removed: removed, inserted: edit.ins || "", at: nowMs }
+function recordUndo(doc, edit, removed, nowMs, isolated) {
+  const entry = { pos: edit.pos, removed, inserted: edit.ins || "", at: nowMs, isolated }
   const prev = doc.undo.length > 0 ? doc.undo[doc.undo.length - 1] : null
   if (coalesces(prev, entry, nowMs)) {
     if (entry.removed === "") {
@@ -379,10 +383,10 @@ export function docLocalEdit(doc, newText, nowMs, caret) {
 }
 
 // An edit decided by code (list continuation, paste, …) rather than typing.
-export function docApplyLocal(doc, edit, nowMs) {
+export function docApplyLocal(doc, edit, nowMs, isolated = false) {
   if (edit.del === 0 && !(edit.ins && edit.ins.length)) return null
   const removed = doc.text.slice(edit.pos, edit.pos + edit.del)
-  recordUndo(doc, edit, removed, nowMs || 0)
+  recordUndo(doc, edit, removed, nowMs || 0, isolated)
   doc.lastEditAt = nowMs || 0
   return nextEdit(doc, edit)
 }
@@ -468,69 +472,57 @@ export function lineBounds(text, pos) {
   return { start: pos === 0 ? 0 : start, end: end }
 }
 
-const LIST_LINE_RE = /^(\s*)([-*+]|(\d+)([.)]))(\s+)(\[[ xX]\]\s+)?/
-
-// Enter at `caret`: continue the list item or checklist the caret is in.
-// An empty item ends the list instead. Returns {edit, caret} or null to let
-// the editor insert a plain newline.
-export function continueList(text, caret) {
-  const source = String(text)
-  const bounds = lineBounds(source, caret)
-  const line = source.slice(bounds.start, bounds.end)
-  const match = LIST_LINE_RE.exec(line)
-  if (!match) return null
-  const prefixLength = match[0].length
-  if (caret < bounds.start + prefixLength) return null
-  const rest = line.slice(prefixLength)
-  if (rest.trim() === "" && caret === bounds.end) {
-    // "- " alone: drop the marker and leave an empty line.
-    return { edit: { pos: bounds.start, del: bounds.end - bounds.start, ins: "" }, caret: bounds.start }
-  }
-  let marker = match[2]
-  if (match[3] !== undefined) marker = (parseInt(match[3], 10) + 1) + match[4]
-  const box = match[6] ? "[ ] " : ""
-  const insert = "\n" + match[1] + marker + match[5] + box
-  return { edit: { pos: caret, del: 0, ins: insert }, caret: caret + insert.length }
+// The editor supplies LF text and offsets. Keep Enter and task recognition
+// identical to the web editor, including quote prefixes and blank items.
+function inFence(text, end) {
+  if (!/```|~~~/.test(text)) return false
+  const lines = text.slice(0, end).split("\n")
+  return fencedLineIndices(lines).has(lines.length - 1)
 }
 
-const TASK_RE = /^(\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\])/
+export function continueList(text, caret) {
+  return editListLine(text, caret, continueListLine)
+}
 
-// Toggles the checkbox on (0-based) line `lineIndex`. Returns an edit or null.
+export function backspaceList(text, caret) {
+  return editListLine(text, caret, removeListPrefix)
+}
+
+export function pasteEdit(text, from, to, clipboard) {
+  const ins = displayText(clipboard)
+  if (from === to) {
+    const line = lineBounds(text, from)
+    if (line.end === from) {
+      const list = pasteListAtMarker(text.slice(line.start, from), ins)
+      if (list !== null && !inFence(text, from)) return { pos: line.start, del: to - line.start, ins: list }
+    }
+  }
+  return { pos: from, del: to - from, ins }
+}
+
+function editListLine(text, caret, operation) {
+  const bounds = lineBounds(text, caret)
+  const result = operation(text.slice(bounds.start, bounds.end), caret - bounds.start)
+  if (!result || inFence(text, bounds.end)) return null
+  result.edit.pos += bounds.start
+  result.caret += bounds.start
+  return result
+}
+
+// Toggles the checkbox on (0-based) line lineIndex. Returns an edit or null.
 export function toggleTaskAtLine(text, lineIndex) {
-  const source = String(text)
+  if (lineIndex < 0) return null
   let start = 0
   for (let i = 0; i < lineIndex; i++) {
-    const next = source.indexOf("\n", start)
+    const next = text.indexOf("\n", start)
     if (next < 0) return null
     start = next + 1
   }
-  let end = source.indexOf("\n", start)
-  if (end < 0) end = source.length
-  const match = TASK_RE.exec(source.slice(start, end))
-  if (!match) return null
-  const at = start + match[1].length
-  return { pos: at, del: 1, ins: match[2] === " " ? "x" : " " }
-}
-
-// Ctrl+B / Ctrl+I: wrap the selection, or unwrap it if already wrapped. With
-// no selection, insert the pair and put the caret between.
-export function wrapSelection(text, selStart, selEnd, marker) {
-  const source = String(text)
-  const a = Math.min(selStart, selEnd)
-  const b = Math.max(selStart, selEnd)
-  const m = String(marker)
-  const inner = source.slice(a, b)
-  if (a >= m.length && source.slice(a - m.length, a) === m && source.slice(b, b + m.length) === m
-      && !(m === "*" && source.slice(a - 2, a) === "**" && source.slice(b, b + 2) === "**")) {
-    return {
-      edit: { pos: a - m.length, del: inner.length + 2 * m.length, ins: inner },
-      selStart: a - m.length, selEnd: b - m.length
-    }
-  }
-  return {
-    edit: { pos: a, del: inner.length, ins: m + inner + m },
-    selStart: a + m.length, selEnd: b + m.length
-  }
+  const end = lineBounds(text, start).end
+  const p = listPrefix(text.slice(start, end).replace(/\r$/, ""))
+  if (!p || !p.task || inFence(text, end)) return null
+  const at = start + p.quote.length + p.indent.length + p.marker.length + p.space.length
+  return { pos: at + 1, del: 1, ins: p.task === "[ ]" ? "x" : " " }
 }
 
 // Tags: `#` + letters/digits/_/-//, at line start or after whitespace, outside
@@ -790,21 +782,20 @@ export function syncLabel(state, pending) {
 // so previewHtml can make its checkboxes `task:<line>` links that toggle the
 // checkbox in the source.
 
-const ATTACHMENT_IMAGE_RE = /!\[([^\]]*)\]\((attachments\/[0-9a-f]{64}\.[A-Za-z0-9]{1,8})(?:\s+"[^"]*")?\)/g
-const FENCE_LINE_RE = /^\s*(```|~~~)/
-
 export function attachmentUrl(dataDir, relative) {
   const rel = String(relative || "")
-  if (!/^attachments\/[0-9a-f]{64}\.[A-Za-z0-9]{1,8}$/.test(rel)) return ""
-  return "file://" + encodeURI(stripTrailingSlash(String(dataDir)) + "/" + rel)
+  if (!attachmentName(rel)) return ""
+  return "file://" + encodeURI(stripTrailingSlash(String(dataDir)) + "/" + rel).replace(/[?#]/g, encodeURIComponent)
 }
 
 export function splitPreview(text, dataDir) {
-  const lines = String(text || "").split("\n")
+  const source = String(text || "")
+  if (!source.includes("attachments/")) return source.trim() ? [{ kind: "text", text: source, line: 0 }] : []
+  const lines = source.split("\n")
+  const byLine = previewAttachmentImages(lines)
   const segments = []
   let buffer = []
   let bufferLine = 0
-  let fenced = false
   function flush(nextLine) {
     const chunk = buffer.join("\n")
     if (chunk.trim() !== "") segments.push({ kind: "text", text: chunk, line: bufferLine })
@@ -813,29 +804,19 @@ export function splitPreview(text, dataDir) {
   }
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
-    if (FENCE_LINE_RE.test(line)) fenced = !fenced
-    if (fenced || FENCE_LINE_RE.test(line)) { buffer.push(line); continue }
+    if (buffer.length === 0) bufferLine = i
+    const images = byLine[i]
     let last = 0
-    let match
-    ATTACHMENT_IMAGE_RE.lastIndex = 0
-    let pieces = ""
-    let emitted = false
-    while ((match = ATTACHMENT_IMAGE_RE.exec(line)) !== null) {
-      pieces += line.slice(last, match.index)
-      last = match.index + match[0].length
-      const url = attachmentUrl(dataDir, match[2])
-      if (url === "") { pieces += match[1]; continue }
-      if (pieces.trim() !== "") buffer.push(pieces)
-      pieces = ""
+    for (const image of images) {
+      const piece = line.slice(last, image.from)
+      last = image.to
+      if (piece.trim() !== "") buffer.push(piece)
       flush(i)
-      segments.push({ kind: "image", url: url, title: match[1] })
-      emitted = true
+      const url = attachmentUrl(dataDir, "attachments/" + image.name)
+      segments.push({ kind: "image", url: url, title: image.alt })
     }
-    pieces += line.slice(last)
-    if (!emitted || pieces.trim() !== "") {
-      if (buffer.length === 0) bufferLine = i
-      buffer.push(pieces)
-    }
+    const tail = line.slice(last)
+    if (!images.length || tail.trim() !== "") buffer.push(tail)
   }
   flush(lines.length)
   return segments
@@ -895,7 +876,7 @@ function quoteFamily(name) {
 }
 
 // The renderer's lists, parsed (they nest, so no single regex fits):
-// render(tag, attrs, items [{ attrs, body }], depth) returns each list's HTML;
+// render(tag, attrs, items [{ attrs, body }], gapAfter, depth) returns each list's HTML;
 // bodies already have their nested lists rendered.
 function transformLists(html, render) {
   const TAG_RE = /<(\/?)(ul|ol|li)\b([^>]*)>/g
@@ -925,7 +906,9 @@ function transformLists(html, render) {
       if (m[1] === "/") break
       if (m[2] === "li") items.push({ attrs: m[3], body: content(depth + 1) })
     }
-    return render(tag, attrs, items, depth)
+    // A sublist followed immediately by the next parent item needs no
+    // extra margin. Two sublists separated in the source still need one.
+    return render(tag, attrs, items, depth === 0 || html.slice(pos, pos + 5) !== "</li>", depth)
   }
   return content(0)
 }
@@ -954,32 +937,49 @@ export function previewHtml(markdown, options) {
 
   let html = renderMarkdown(source, { title: o.title === true, resolveAttachment: function (name) { return "attachments/" + name } })
 
-  // Checkboxes: a glyph link that asks the owner to toggle that line.
+  // Checkboxes are emitted in source order. Count newlines just once even
+  // when a long note contains hundreds of tasks.
+  let line = startLine
+  let nextBreak = source.indexOf("\n")
   html = html.replace(/<input type="checkbox" class="task" data-off="(\d+)"( checked)?> ?/g, function (whole, off, checked) {
-    const line = startLine + source.slice(0, Number(off)).split("\n").length - 1
+    while (nextBreak >= 0 && nextBreak < Number(off)) {
+      line++
+      nextBreak = source.indexOf("\n", nextBreak + 1)
+    }
     const glyph = checked ? GLYPH.taskDone : GLYPH.taskOpen
     return '<a href="task:' + line + '" style="text-decoration:none;color:' + (checked ? link : text)
       + '"><span style="font-family:' + mono + '">' + glyph + "</span></a>&nbsp;&nbsp;"
   })
   html = html.replace(/<li class="task-item done">/g, '<li style="color:' + muted + '">')
   html = html.replace(/<li class="task-item">/g, "<li>")
-  html = transformLists(html, function (tag, attrs, items, depth) {
+  html = transformLists(html, function (tag, attrs, items, gapAfter, depth) {
     const box = /^(<a href="task:[^"]*"[^>]*><span[^>]*>[^<]*<\/span><\/a>)(?:&nbsp;)*\s*/
-    const tasks = tag === "ul" && items.some(function (item) { return box.test(item.body) })
-    if (!tasks) {
-      return "<" + tag + attrs + ">" + items.map(function (item) { return "<li" + item.attrs + ">" + item.body + "</li>" }).join("") + "</" + tag + ">"
-    }
-    // Qt draws a bullet whatever list-style-type says: a checklist becomes a
-    // table, checkbox | text. Wrapped lines and nested lists (in the text
-    // cell) then indent under the text.
-    const rows = items.map(function (item) {
+    // Qt's native list indent differs from a checklist table's. Use one
+    // marker column for all groups so adding a task cannot shift its
+    // neighbours or make wrapped lines run under their bullet.
+    const start = /start="(\d+)"/.exec(attrs)
+    const first = start ? Number(start[1]) : 1
+    const markerWidth = tag === "ol" ? 1 + String(first + items.length - 1).length * 0.7 : 1.7
+    const rows = items.map(function (item, index) {
       const m = box.exec(item.body)
-      const body = (m ? item.body.slice(m[0].length) : item.body).replace(/^<p>([\s\S]*?)<\/p>/, "$1")
-      return '<tr><td valign="top" width="' + Math.round(size * 1.7) + '">' + (m ? m[1] : "&bull;") + "</td><td" + item.attrs + ">"
+      let body = m ? item.body.slice(m[0].length) : item.body || "&nbsp;"
+      let marker = m ? m[1] : "&bull;"
+      if (tag === "ol") {
+        marker = first + index + "."
+        // A task keeps its number and its clickable box.
+        if (m) body = body.startsWith("<p>") ? "<p>" + m[0] + body.slice(3) : item.body
+      }
+      // Qt lays out nested tables repeatedly. At deeper levels keep
+      // the marker (including the task link) in the text flow instead.
+      if (depth >= 4) return "<div" + item.attrs + ">" + marker + "&nbsp;&nbsp;" + body + "</div>"
+      return '<tr><td valign="top" width="' + Math.round(size * markerWidth) + '">' + marker + "</td><td" + item.attrs + ">"
         + body + "</td></tr>"
     })
-    const table = '<table cellspacing="0" cellpadding="1">' + rows.join("") + "</table>"
-    return depth === 0 ? lead + table + spacer : table
+    if (depth >= 4) return '<div style="margin-left:' + (depth < 6 ? size : 0) + 'px;color:' + text + '">' + rows.join("") + "</div>" + (gapAfter ? spacer : "")
+    // An auto-sized table makes Qt wrap a nested checklist to the width of
+    // the parent label, sometimes only one or two characters per line.
+    const table = '<table width="100%" cellspacing="0" cellpadding="1" style="color:' + text + '">' + rows.join("") + "</table>"
+    return gapAfter ? lead + table + spacer : table
   })
 
   // Remote images are not fetched: they become links. (Attachments are
@@ -995,8 +995,11 @@ export function previewHtml(markdown, options) {
 
   // Code blocks: a tinted box. Inline code: the mono font on a tint.
   html = html.replace(/<pre><code[^>]*>([\s\S]*?)<\/code><\/pre>/g, function (whole, code) {
-    return lead + '<table width="100%" cellspacing="0" cellpadding="' + Math.round(size * 0.7) + '" bgcolor="' + codeBg + '"><tr><td style="white-space:pre;font-family:' + mono + ";font-size:" + Math.round(size * 0.9)
-      + 'px">' + code.replace(/\n$/, "") + "</td></tr></table>" + spacer
+    // Qt strips newlines at cell edges. Keep explicit blank code lines.
+    if (code.startsWith("\n")) code = "&#8203;" + code
+    if (code.endsWith("\n")) code += "&#8203;"
+    return lead + '<table width="100%" cellspacing="0" cellpadding="' + Math.round(size * 0.7) + '" bgcolor="' + codeBg + '"><tr><td style="white-space:pre-wrap;font-family:' + mono + ";font-size:" + Math.round(size * 0.9)
+      + 'px">' + code + "</td></tr></table>" + spacer
   })
   html = html.replace(/<code>/g, '<code style="font-family:' + mono + ";font-size:" + Math.round(size * 0.9)
     + "px;background-color:" + codeBg + '">&#8202;')
@@ -1006,17 +1009,24 @@ export function previewHtml(markdown, options) {
   html = html.replace(/<del>/g, '<s style="color:' + muted + '">').replace(/<\/del>/g, "</s>")
 
   // Quotes: an accent bar on the left, muted text. Qt draws a table's margin
-  // inside its background, so no margins on tables; paragraphs in a quote get
-  // none either, or the bar would not line up with the text.
+  // inside its background. Keep a gap between quoted paragraphs, but none
+  // at the edges or the bar would not line up with the text.
   html = html.replace(/<blockquote>[\s\S]*?<\/blockquote>/g, function (quote) {
-    return quote.replace(/<p>/g, '<p style="margin-top:0;margin-bottom:0">')
+    return quote.replace(/<\/p><p>/g, '</p><p style="margin-top:' + gap + 'px;margin-bottom:0">')
+      .replace(/<p>/g, '<p style="margin-top:0;margin-bottom:0">')
   })
   // Qt stretches no cell background to the row height, so the bar is an
   // accent table around a page-coloured one, 3 px apart on the left.
-  html = html.replace(/<blockquote>/g, lead + '<table width="100%" cellspacing="0" cellpadding="0" bgcolor="' + link
+  // Only the outer quote needs this pair of tables. Native indentation
+  // inside it avoids exponential layout cost on deeply quoted text.
+  const quoteStart = lead + '<table width="100%" cellspacing="0" cellpadding="0" bgcolor="' + link
     + '"><tr><td style="padding-left:3px"><table width="100%" cellspacing="0" cellpadding="0" bgcolor="' + pageBg
-    + '"><tr><td style="padding-left:' + Math.round(size * 0.8) + "px;color:" + muted + '">')
-  html = html.replace(/<\/blockquote>/g, "</td></tr></table></td></tr></table>" + spacer)
+    + '"><tr><td style="padding-left:' + Math.round(size * 0.8) + "px;color:" + muted + '">'
+  let quoteDepth = 0
+  html = html.replace(/<\/?blockquote>/g, function (tag) {
+    if (tag === "<blockquote>") return quoteDepth++ === 0 ? quoteStart : '<div style="margin-left:' + (quoteDepth <= 4 ? size : 0) + 'px">'
+    return --quoteDepth === 0 ? "</td></tr></table></td></tr></table>" + spacer : "</div>"
+  })
 
   // The rule: a 2 px line in the muted colour, like the web app.
   html = html.replace(/<hr>/g, lead + '<table width="100%" cellspacing="0" cellpadding="0"><tr><td style="font-size:1px" height="2" bgcolor="'
@@ -1036,7 +1046,6 @@ export function previewHtml(markdown, options) {
   html = html.replace(/<p class="title">/g, '<p style="font-size:' + Math.round(size * 1.55)
     + 'px;font-weight:700;margin-top:0;margin-bottom:' + Math.round(size * 0.35) + 'px">')
   html = html.replace(/<p>/g, '<p style="margin-top:0;margin-bottom:' + gap + "px;line-height:" + Math.round(size * 1.45) + 'px">')
-  html = html.replace(/<(ul|ol)( start="\d+")?>/g, '<$1$2 style="margin-top:0;margin-bottom:' + gap + 'px">')
 
   // No spacers at the edges of a segment.
   if (html.indexOf(lead) === 0) html = html.slice(lead.length)

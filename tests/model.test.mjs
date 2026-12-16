@@ -339,9 +339,56 @@ test("splitPreview lifts attachment images and keeps each text segment's first l
   assert.match(segments[2].text, /- \[ \] in code/)
 })
 
+test("splitPreview leaves escaped and literal attachment examples alone", () => {
+  const image = "![shot](attachments/" + sha + ".png)"
+  const literal = [
+    "\\" + image, "`" + image + "`", "``x`" + image + "``",
+    "````md linenos", "~~~", "```", image, "````",
+    "> ~~~js", "> " + image, "> ~~~", "- parent", "    ```", "    " + image, "    ```"
+  ].join("\n")
+  assert.deepEqual(M.splitPreview(literal, "/data"), [{ kind: "text", text: literal, line: 0 }])
+  const parts = M.splitPreview(literal + "\n\n`" + image + "` " + image + "\n- [ ] after", "/data")
+  assert.deepEqual(parts.map(p => p.kind), ["text", "image", "text"])
+  assert.equal(parts[0].text, literal + "\n\n`" + image + "` ")
+  assert.equal(parts[2].line, literal.split("\n").length + 2)
+})
+
+test("splitPreview respects multiline code spans within each rendered paragraph", () => {
+  const image = "![shot](attachments/" + sha + ".png)"
+  for (const note of [
+    "Title\nSee `example\n" + image + "\nend`",
+    "```\ncode\n```\nSee `example\n" + image + "\nend`",
+    "> See ``example\n> ` " + image + "\n> end``",
+    "- [ ] See `example\n    " + image + "\n    end`"
+  ]) {
+    assert.deepEqual(M.splitPreview(note, "/d"), [{ kind: "text", text: note, line: 0 }])
+  }
+  const mixed = "Title\n🎉 `begin\n" + image + " end` " + image
+  const parts = M.splitPreview(mixed, "/d")
+  assert.deepEqual(parts.map(p => p.kind), ["text", "image"])
+  assert.equal(parts[0].text, mixed.slice(0, -image.length))
+  // Ticks in the title, another paragraph or a sibling item do not pair.
+  for (const note of [
+    "Title `open\n" + image + "\nend`",
+    "Title\nSee `example\n\n" + image + "\nend`",
+    "- See `example\n- " + image + " end`"
+  ]) {
+    assert.equal(M.splitPreview(note, "/d").filter(p => p.kind === "image").length, 1)
+  }
+})
+
+test("splitPreview preserves source lines around consecutive images and tasks", () => {
+  const image = "![shot](<attachments/" + sha + ".png>)"
+  const parts = M.splitPreview(image + "\n- [ ] first " + image + "\n\n- [x] last", "/data")
+  assert.deepEqual(parts.map(p => p.kind), ["image", "text", "image", "text"])
+  assert.match(M.previewHtml(parts[1].text, { startLine: parts[1].line }), /href="task:1"/)
+  assert.match(M.previewHtml(parts[3].text, { startLine: parts[3].line }), /href="task:3"/)
+})
+
 test("attachment urls only for well-formed names", () => {
   assert.equal(M.attachmentUrl("/d", "attachments/../x.png"), "")
   assert.equal(M.attachmentUrl("/d", "attachments/" + sha + ".png"), "file:///d/attachments/" + sha + ".png")
+  assert.equal(M.attachmentUrl("/d #1?", "attachments/" + sha + ".png"), "file:///d%20%231%3F/attachments/" + sha + ".png")
 })
 
 test("file links: local paths only, decoded", () => {
@@ -379,7 +426,7 @@ test("previewHtml: the web renderer, themed for Qt", () => {
 
 test("previewHtml: code blocks, tables, quotes and rules get Qt markup", () => {
   const out = M.previewHtml("T\n\n```\nmkdir x\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n> q\n\n---", look)
-  assert.match(out, /<table width="100%"[^>]*bgcolor="#222222"><tr><td style="white-space:pre;font-family:'JetBrainsMono Nerd Font'[^"]*">mkdir x<\/td>/)
+  assert.match(out, /<table width="100%"[^>]*bgcolor="#222222"><tr><td style="white-space:pre-wrap;font-family:'JetBrainsMono Nerd Font'[^"]*">mkdir x<\/td>/)
   assert.match(out, /<table border="1"[^>]*border-color:#333333[^>]*><thead><tr><th align="left">a<\/th><th align="left">b<\/th>/)
   assert.match(out, /bgcolor="#ff0000"><tr><td style="padding-left:3px"><table [^>]*><tr><td style="[^"]*color:#888888">/)
   assert.match(out, /<td style="font-size:1px" height="2" bgcolor="#888888"><\/td>/)
@@ -391,6 +438,23 @@ test("previewHtml: checkboxes are task links for their line in the whole note", 
   assert.doesNotMatch(out, /<ul/)
   assert.match(out, new RegExp('<tr><td valign="top"[^>]*><a href="task:5" style="text-decoration:none;color:#eeeeee"><span[^>]*>' + M.GLYPH.taskOpen + "</span></a></td><td>open</td></tr>"))
   assert.match(out, new RegExp('<a href="task:6" style="text-decoration:none;color:#ff0000"><span[^>]*>' + M.GLYPH.taskDone + '</span></a></td><td style="color:#888888">done</td>'))
+})
+
+test("previewHtml keeps list groups, empty markers and source lines for mixed tasks", () => {
+  const src = "- a\n- \n\n- [ ] b\n  - [x] child\n\n- [ ] d\n\n1. [ ] e\n2. f"
+  const out = M.previewHtml(src, { startLine: 10 })
+  assert.match(out, /&bull;<\/td><td>a<\/td><\/tr><tr><td[^>]*>&bull;<\/td><td>&nbsp;<\/td><\/tr><\/table>/)
+  assert.deepEqual([...out.matchAll(/href="task:(\d+)"/g)].map(m => +m[1]), [13, 14, 16, 18])
+  assert.equal(out.match(/<table width="100%"/g).length, 5)
+  assert.match(out, /<\/table><p[^>]*>&nbsp;<\/p>.*<table/)
+  assert.match(out, />1\.<\/td><td><a href="task:18"/)
+  assert.match(out, />2\.<\/td><td>f<\/td>/)
+})
+
+test("previewHtml keeps open child tasks legible under completed parents", () => {
+  const out = M.previewHtml("- [x] done\n  - [ ] open", look)
+  assert.match(out, /<td style="color:#888888">done<table [^>]*style="color:#eeeeee">/)
+  assert.match(out, /href="task:1"[^>]*color:#eeeeee"/)
 })
 
 test("previewHtml: bare URLs with fragments are one link", () => {

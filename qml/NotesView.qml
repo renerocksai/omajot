@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../Model.mjs" as Model
 
@@ -19,9 +20,9 @@ FocusScope {
   property real listWidth: Style.space(270)
   property real contentMargin: Style.space(14)
 
-  property color foreground: Color.foreground
-  property color background: Color.background
-  property color accent: Color.accent
+  property color foreground: Commons.Color.foreground
+  property color background: Commons.Color.background
+  property color accent: Commons.Color.accent
   readonly property color muted: Qt.darker(foreground, 1.5)
   property string fontFamily: Style.font.resolvedFamily || Style.font.family
   property real editorFontSize: service && service.editorFontSize > 0
@@ -138,7 +139,7 @@ FocusScope {
     } else if (selectedNoteId === "") {
       selectFirstNote()
     }
-    Qt.callLater(function() { root.forceActiveFocus() })
+    Qt.callLater(function() { content.forceActiveFocus() })
   }
 
   // Quick capture: a fresh note without a folder, focused.
@@ -196,7 +197,14 @@ FocusScope {
     }
     if (indexOfNote(selectedNoteId) < 0) selectFirstNote()
   }
-  onVisibleNotesChanged: Qt.callLater(root.reconcileSelection)
+  // Coalesce index updates, but cancel the pending selection work with
+  // this view when the shell unloads the plugin during a rescan.
+  onVisibleNotesChanged: selectionTimer.restart()
+  Timer {
+    id: selectionTimer
+    interval: 0
+    onTriggered: root.reconcileSelection()
+  }
 
   // --- actions ------------------------------------------------------------------
 
@@ -216,24 +224,28 @@ FocusScope {
       }
       searchField.text = ""
       root.selectNote(id)
-      focusWhenLoaded.restart()
+      root.editSelected()
     })
   }
 
-  Timer {
-    id: focusWhenLoaded
-    interval: 40
-    repeat: true
-    property int attempts: 0
-    onTriggered: {
-      attempts += 1
-      if (editor.loaded || attempts > 50) {
-        stop()
-        attempts = 0
-        editor.focusEditor(false)
-      }
-    }
+  // The keyboard and double-click actions must reveal a writable editor
+  // even when we were reading in preview-only mode. Avoid stealing focus
+  // if the user switches notes while the open request is pending.
+  property string pendingFocus: ""
+  function editSelected() {
+    if (!active || selectedNoteId === "") return
+    if (mode === "preview") mode = "source"
+    pendingFocus = selectedNoteId
+    focusIfLoaded()
   }
+
+  function focusIfLoaded() {
+    if (!active || !editor.loaded || editor.noteId !== pendingFocus) return
+    pendingFocus = ""
+    editor.focusEditor(false)
+  }
+  onSelectedNoteIdChanged: pendingFocus = ""
+  onActiveChanged: if (!active) pendingFocus = ""
 
   function togglePin() {
     if (selectedNote) service.setNote(selectedNote.id, { pinned: !selectedNote.pinned })
@@ -249,6 +261,7 @@ FocusScope {
   }
 
   function cycleMode() {
+    if (mode === "source" && editor.editorFocused) content.forceActiveFocus()
     mode = mode === "split" ? "source" : (mode === "source" ? "preview" : "split")
   }
 
@@ -267,7 +280,7 @@ FocusScope {
     if (picker.kind === "note") service.setNote(picker.id, { folder: target || null })
     else if (picker.kind === "folder" && target !== picker.id) service.moveFolder(picker.id, target || null)
     picker = null
-    root.forceActiveFocus()
+    content.forceActiveFocus()
   }
 
   // Folders a folder may move into: not itself, not its own subtree.
@@ -311,14 +324,14 @@ FocusScope {
   function openFileLink(path) {
     root.fileLinkPath = path
     root.fileVerdict = "checking"
-    root.forceActiveFocus() // Esc, Tab and Enter go to the dialog
+    content.forceActiveFocus() // Esc, Tab and Enter go to the dialog
     fileCheck.command = ["sh", root.service.pluginPath("tools/open-file.sh"), "--check", path]
     fileCheck.running = true
   }
 
   function closeFileLink() {
     root.fileVerdict = ""
-    root.forceActiveFocus()
+    content.forceActiveFocus()
   }
 
   Process {
@@ -352,15 +365,22 @@ FocusScope {
       return
     }
     if (root.picker || root.phoneOpen) return
+    // Preview checkboxes are ordinary note edits, including when the
+    // source editor is hidden and the list still owns keyboard focus.
+    if (ctrl && editor.loaded && root.mode !== "source" && (event.key === Qt.Key_Z || event.key === Qt.Key_Y)) {
+      editor.history(event.key === Qt.Key_Y || (event.modifiers & Qt.ShiftModifier) !== 0)
+      event.accepted = true
+      return
+    }
     var text = event.text
     if (event.key === Qt.Key_Down || text === "j") root.activePane === 0 ? root.moveSourceSelection(1) : root.moveNoteSelection(1)
     else if (event.key === Qt.Key_Up || text === "k") root.activePane === 0 ? root.moveSourceSelection(-1) : root.moveNoteSelection(-1)
     else if (event.key === Qt.Key_Left || text === "h") root.activePane = 0
     else if (event.key === Qt.Key_Right || text === "l") {
       if (root.activePane === 0) root.activePane = 1
-      else editor.focusEditor(false)
+      else root.editSelected()
     }
-    else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) editor.focusEditor(false)
+    else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) root.editSelected()
     else if (text === "/") { searchField.forceActiveFocus(); searchField.selectAll() }
     else if (text === "n") root.newNote()
     else if (text === "p") root.togglePin()
@@ -480,15 +500,16 @@ FocusScope {
           width: Style.space(7)
           height: width
           radius: width / 2
-          color: syncRow.problem ? Color.urgent : syncRow.synced ? root.accent : root.muted
+          color: syncRow.problem ? Commons.Color.urgent : syncRow.synced ? root.accent : root.muted
         }
 
         Text {
           id: syncLabel
           width: syncRow.width - Style.space(13)
           elide: Text.ElideRight
+          textFormat: Text.PlainText
           text: root.service ? root.service.syncText : ""
-          color: syncRow.problem ? Color.urgent : root.muted
+          color: syncRow.problem ? Commons.Color.urgent : root.muted
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
         }
@@ -633,7 +654,7 @@ FocusScope {
             onClicked: {
               root.activePane = 0
               root.selectSource(sourceRow.modelData)
-              root.forceActiveFocus()
+              content.forceActiveFocus()
             }
             onDoubleClicked: if (sourceRow.isFolder) root.renamingFolder = sourceRow.modelData.id
           }
@@ -666,11 +687,11 @@ FocusScope {
           var name = Model.plainLine(text)
           if (name !== "") root.service.renameFolder(root.renamingFolder, name)
           root.renamingFolder = ""
-          root.forceActiveFocus()
+          content.forceActiveFocus()
         }
         Keys.onEscapePressed: {
           root.renamingFolder = ""
-          root.forceActiveFocus()
+          content.forceActiveFocus()
         }
         onActiveFocusChanged: if (!activeFocus && visible) root.renamingFolder = ""
       }
@@ -702,6 +723,7 @@ FocusScope {
         anchors.left: parent.left
         anchors.right: newNoteButton.left
         anchors.rightMargin: Style.space(4)
+        textFormat: Text.PlainText
         text: root.sourceTitle
         elide: Text.ElideRight
         color: root.foreground
@@ -737,16 +759,16 @@ FocusScope {
         }
         Keys.onEscapePressed: {
           text = ""
-          root.forceActiveFocus()
+          content.forceActiveFocus()
         }
         Keys.onReturnPressed: {
           root.activePane = 1
-          root.forceActiveFocus()
+          content.forceActiveFocus()
         }
         Keys.onDownPressed: {
           root.activePane = 1
           root.moveNoteSelection(1)
-          root.forceActiveFocus()
+          content.forceActiveFocus()
         }
       }
 
@@ -779,11 +801,11 @@ FocusScope {
           onClicked: {
             root.activePane = 1
             root.selectNote(modelData.id)
-            root.forceActiveFocus()
+            content.forceActiveFocus()
           }
           onDoubleClicked: {
             root.selectNote(modelData.id)
-            editor.focusEditor(false)
+            root.editSelected()
           }
         }
 
@@ -922,9 +944,10 @@ FocusScope {
         accent: root.accent
         fontFamily: root.fontFamily
         fontSize: root.editorFontSize
+        onLoadedChanged: if (loaded) root.focusIfLoaded()
         onEscapePressed: {
           root.activePane = 1
-          root.forceActiveFocus()
+          content.forceActiveFocus()
         }
         onFileLinkActivated: function(path) { root.openFileLink(path) }
       }
@@ -932,6 +955,7 @@ FocusScope {
       Text {
         anchors.centerIn: parent
         visible: root.selectedNote === null
+        textFormat: Text.PlainText
         text: !root.service ? ""
           : root.service.daemonState === "installing" ? "Installing the omajot program…"
           : root.service.daemonState === "missing"
@@ -973,6 +997,7 @@ FocusScope {
         spacing: Style.space(4)
         Text {
           width: parent.width
+          textFormat: Text.PlainText
           text: root.picker ? "Move “" + root.picker.title + "” to" : ""
           elide: Text.ElideRight
           color: root.foreground
@@ -995,6 +1020,9 @@ FocusScope {
               anchors.left: parent.left
               anchors.leftMargin: Style.space(6) + modelData.depth * Style.space(12)
               anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText
+              anchors.right: parent.right
+              elide: Text.ElideRight
               text: (modelData.id === "" ? Model.GLYPH.unfiled : Model.GLYPH.folder) + "  " + modelData.name
               color: root.foreground
               font.family: root.fontFamily
@@ -1037,6 +1065,7 @@ FocusScope {
 
         Text {
           anchors.horizontalCenter: parent.horizontalCenter
+          textFormat: Text.PlainText
           text: root.phoneInvite ? root.phoneInvite.title.replace(/:$/, "") : "Open omajot on your phone"
           color: root.foreground
           font.family: root.fontFamily
@@ -1073,9 +1102,10 @@ FocusScope {
         Text {
           width: Style.space(420)
           visible: text !== ""
+          textFormat: Text.PlainText
           text: root.phoneInvite && root.phoneInvite.note ? root.phoneInvite.note : ""
           wrapMode: Text.Wrap
-          color: Color.urgent
+          color: Commons.Color.urgent
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
         }
@@ -1087,6 +1117,7 @@ FocusScope {
             required property var modelData
             required property int index
             width: Style.space(420)
+            textFormat: TextEdit.PlainText
             text: (index + 1) + ". " + modelData
             wrapMode: TextEdit.Wrap
             readOnly: true
@@ -1100,6 +1131,7 @@ FocusScope {
         TextEdit {
           anchors.horizontalCenter: parent.horizontalCenter
           visible: root.phoneQr !== null
+          textFormat: TextEdit.PlainText
           text: root.service ? root.service.activeHub : ""
           readOnly: true
           selectByMouse: true
@@ -1124,6 +1156,7 @@ FocusScope {
           wrapMode: TextEdit.Wrap
           readOnly: true
           selectByMouse: true
+          textFormat: TextEdit.PlainText
           text: root.phoneQr ? root.phoneQr.footer : (root.phoneInvite ? "" : "")
           visible: text !== ""
           color: root.muted

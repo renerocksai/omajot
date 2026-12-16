@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import "../Model.mjs" as Model
 
 // One note in a list: title, then time and snippet, with pin and tags.
@@ -10,8 +11,8 @@ Rectangle {
   property date now: new Date()
   property bool selected: false
   property bool dimmed: false
-  property color foreground: Color.foreground
-  property color accent: Color.accent
+  property color foreground: Commons.Color.foreground
+  property color accent: Commons.Color.accent
   property string fontFamily: Style.font.family
 
   signal clicked()

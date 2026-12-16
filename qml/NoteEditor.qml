@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import "../Model.mjs" as Model
 
 // Markdown source editor for one note, with an optional preview beside it or
@@ -18,8 +19,8 @@ Item {
   property string noteId: ""
   // "source" | "preview" | "split"
   property string mode: "source"
-  property color foreground: Color.foreground
-  property color accent: Color.accent
+  property color foreground: Commons.Color.foreground
+  property color accent: Commons.Color.accent
   property string fontFamily: Style.font.family
   property string monoFamily: "monospace"
   property real fontSize: Style.font.bodySmall
@@ -60,7 +61,9 @@ Item {
     root.applying = true
     textArea.text = ""
     root.applying = false
+    previewTimer.stop()
     root.previewText = ""
+    preview.contentY = 0
     if (!root.service || root.noteId === "") return
     root.attachedNote = root.noteId
     root.service.openDoc(root.noteId)
@@ -96,8 +99,7 @@ Item {
       }
       root.applying = false
       // Belt and braces: a view that somehow diverged takes the document's text.
-      var expected = root.service.docText(root.noteId)
-      if (textArea.text !== expected) root.setWholeText(expected)
+      if (textArea.text !== root.service.editorText(note)) root.setWholeText(root.service.docText(note))
       root.syncPreview()
     }
   }
@@ -105,7 +107,7 @@ Item {
   Timer {
     id: previewTimer
     interval: 120
-    onTriggered: root.previewText = textArea.text
+    onTriggered: if (root.loaded) root.previewText = root.service.docText(root.noteId)
   }
 
   // --- helpers that edit through the service ------------------------------------
@@ -116,7 +118,7 @@ Item {
   }
 
   function wrap(marker) {
-    var r = Model.wrapSelection(textArea.text, textArea.selectionStart, textArea.selectionEnd, marker)
+    var r = Model.wrapSelection(root.service.docText(root.noteId), textArea.selectionStart, textArea.selectionEnd, marker)
     root.service.applyEdit(root.noteId, r.edit, r.selEnd)
     textArea.select(r.selStart, r.selEnd)
   }
@@ -127,14 +129,25 @@ Item {
   }
 
   function paste() {
-    root.service.paste(root.noteId, textArea.selectionStart, textArea.selectionEnd, function(caret) {
-      if (caret >= 0) textArea.cursorPosition = Math.min(caret, textArea.length)
+    var note = root.noteId
+    root.service.paste(note, textArea.selectionStart, textArea.selectionEnd, function(caret) {
+      if (note === root.noteId && caret >= 0) textArea.cursorPosition = Math.min(caret, textArea.length)
     })
   }
 
   function toggleTask(line) {
-    var edit = Model.toggleTaskAtLine(root.service.docText(root.noteId), line)
-    if (edit) root.service.applyEdit(root.noteId, edit, textArea.cursorPosition)
+    // A click can arrive during the debounce after a line was added or
+    // removed. Never apply an old line number to a different task.
+    if (!root.loaded || root.previewText !== root.service.docText(root.noteId)) return
+    var edit = Model.toggleTaskAtLine(root.previewText, line)
+    if (edit) {
+      root.service.applyEdit(root.noteId, edit, textArea.cursorPosition)
+      // Rebuild after the link handler returns. A second click should
+      // not have to wait for the typing debounce.
+      Qt.callLater(function() {
+        if (root.loaded) root.previewText = root.service.docText(root.noteId)
+      })
+    }
   }
 
   // --- tag completion ---------------------------------------------------------
@@ -223,9 +236,12 @@ Item {
         } else if (event.key === Qt.Key_Tab && root.completions.length > 0) {
           root.acceptCompletion(root.completions[0])
           event.accepted = true
-        } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+        } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Backspace)
                    && !ctrl && !shift && textArea.selectedText === "") {
-          var r = Model.continueList(textArea.text, textArea.cursorPosition)
+          var text = root.service.docText(root.noteId)
+          var r = event.key === Qt.Key_Backspace
+            ? Model.backspaceList(text, textArea.cursorPosition)
+            : Model.continueList(text, textArea.cursorPosition)
           if (r) {
             root.editAndPlace(r.edit, r.caret)
             event.accepted = true
@@ -255,7 +271,7 @@ Item {
         required property var modelData
         required property int index
         radius: Style.cornerRadius
-        color: index === 0 ? Style.selectedFillFor(root.foreground, root.accent) : Color.background
+        color: index === 0 ? Style.selectedFillFor(root.foreground, root.accent) : Commons.Color.background
         border.width: 1
         border.color: Style.normalBorderFor(root.foreground, root.accent)
         width: chip.implicitWidth + Style.space(12)

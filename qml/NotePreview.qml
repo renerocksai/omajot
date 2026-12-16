@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import "../Model.mjs" as Model
 
 // Rendered markdown for one note, with the web app's renderer (Model.previewHtml):
@@ -16,10 +17,10 @@ Flickable {
   // Changes when an attachment finishes downloading; a new URL makes Qt load
   // an image again instead of keeping a failed load.
   property int reloadStamp: 0
-  property color foreground: Color.foreground
-  property color accent: Color.accent
-  property color background: Color.background
-  property color muted: Color.muted
+  property color foreground: Commons.Color.foreground
+  property color accent: Commons.Color.accent
+  property color background: Commons.Color.background
+  property color muted: Commons.Color.muted
   // Code and the checkbox glyphs; the text uses the proportional font.
   property string fontFamily: Style.font.family
   property string proseFamily: "sans-serif"

@@ -273,22 +273,105 @@ fn sample() Store {
     return .{ .notes = &S.notes, .folders = &S.folders };
 }
 
+/// Keep the preview's hit targets and the edit they trigger on the same
+/// grammar. All slices and byte offsets refer to the unchanged source.
+pub const MarkdownLine = struct {
+    pub const max_indent = 12;
+
+    text: []const u8,
+    quotes: usize,
+    indent: u16,
+
+    pub fn parse(raw: []const u8) MarkdownLine {
+        var s = std.mem.trimEnd(u8, raw, "\r");
+        var quotes: usize = 0;
+        var indent: u16 = 0;
+        while (s.len > 0) : (s = s[1..]) {
+            switch (s[0]) {
+                ' ' => indent +|= 1,
+                '\t' => indent +|= 4,
+                '>' => {
+                    quotes += 1;
+                    if (s.len > 1 and s[1] == ' ') s = s[1..];
+                },
+                else => break,
+            }
+        }
+        return .{ .text = s, .quotes = quotes, .indent = @min(max_indent, indent) };
+    }
+
+    const ListItem = struct { number: ?u32, task: ?usize, body: []const u8 };
+
+    pub fn listItem(line: MarkdownLine) ?ListItem {
+        const s = line.text;
+        if (s.len == 0) return null;
+        var n: usize = 0;
+        while (n < s.len and std.ascii.isDigit(s[n])) n += 1;
+        if (n == s.len or n > 9 or std.mem.findScalar(u8, if (n == 0) "-*+" else ".)", s[n]) == null) return null;
+        if (n + 1 < s.len and s[n + 1] != ' ' and s[n + 1] != '\t') return null;
+        var body = std.mem.trimStart(u8, s[n + 1 ..], " \t");
+        var task: ?usize = null;
+        if (body.len >= 3 and body[0] == '[' and body[2] == ']' and std.mem.findScalar(u8, " xX", body[1]) != null and
+            (body.len == 3 or body[3] == ' ' or body[3] == '\t'))
+        {
+            task = s.len - body.len + 1;
+            body = std.mem.trimStart(u8, body[3..], " \t");
+        }
+        return .{ .number = if (n == 0) null else std.fmt.parseInt(u32, s[0..n], 10) catch return null, .task = task, .body = body };
+    }
+
+    pub const Fence = struct {
+        marker: []const u8,
+        lang: []const u8,
+        quotes: usize,
+
+        pub fn closes(f: Fence, line: MarkdownLine) bool {
+            if (line.quotes != f.quotes or !std.mem.startsWith(u8, line.text, f.marker)) return false;
+            return std.mem.trim(u8, std.mem.trimStart(u8, line.text, f.marker[0..1]), " \t").len == 0;
+        }
+    };
+
+    pub fn fence(line: MarkdownLine) ?Fence {
+        // A fenced example can start immediately after a list marker.
+        var s = line.text;
+        if (line.listItem()) |item| {
+            if (item.task != null) return null;
+            s = item.body;
+        }
+        if (s.len < 3 or (s[0] != '`' and s[0] != '~')) return null;
+        const tail = std.mem.trimStart(u8, s, s[0..1]);
+        const n = s.len - tail.len;
+        if (n < 3 or (s[0] == '`' and std.mem.findScalar(u8, tail, '`') != null)) return null;
+        return .{ .marker = s[0..n], .lang = std.mem.trim(u8, tail, " \t"), .quotes = line.quotes };
+    }
+};
+
 /// The note text with the checkbox on `line` (0-based) toggled, `[ ]` <->
 /// `[x]`; null when that line is no checklist item.
 pub fn toggleTaskLine(arena: Allocator, text: []const u8, line: usize) !?[]u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var fence: ?MarkdownLine.Fence = null;
     var start: usize = 0;
     var i: usize = 0;
-    while (i < line) : (i += 1) start = (std.mem.findScalarPos(u8, text, start, '\n') orelse return null) + 1;
-    const end = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
-    const l = text[start..end];
-    const lead = l.len - std.mem.trimStart(u8, l, " \t").len;
-    const rest = l[lead..];
-    if (rest.len < 5 or std.mem.findScalar(u8, "-*+", rest[0]) == null or rest[1] != ' ' or rest[2] != '[' or rest[4] != ']') return null;
-    const mark = rest[3];
-    if (mark != ' ' and mark != 'x' and mark != 'X') return null;
-    const out = try arena.dupe(u8, text);
-    out[start + lead + 3] = if (mark == ' ') 'x' else ' ';
-    return out;
+    while (i <= line) : (i += 1) {
+        const raw = lines.next() orelse return null;
+        defer start += raw.len + 1;
+        const l = MarkdownLine.parse(raw);
+        if (fence) |f| {
+            if (l.quotes >= f.quotes) {
+                if (f.closes(l)) fence = null;
+                continue;
+            }
+        }
+        fence = l.fence();
+        if (i != line) continue;
+        const item = l.listItem() orelse return null;
+        const offset = start + std.mem.trimEnd(u8, raw, "\r").len - l.text.len + (item.task orelse return null);
+        const out = try arena.dupe(u8, text);
+        out[offset] = if (text[offset] == ' ') 'x' else ' ';
+        return out;
+    }
+    return null;
 }
 
 /// The local path of a `file://` link (`file:///p` or `file://localhost/p`,
@@ -326,6 +409,22 @@ test "toggleTaskLine" {
     try std.testing.expect(try toggleTaskLine(a, text, 0) == null);
     try std.testing.expect(try toggleTaskLine(a, text, 3) == null);
     try std.testing.expect(try toggleTaskLine(a, text, 9) == null);
+}
+
+test "toggleTaskLine: tasks in lists and quotes, never links or code" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const text = "🍎\r\n> \t9)  [X]\tthing\r\n+\t[ ]\r\n";
+    try testing.expectEqualStrings("🍎\r\n> \t9)  [ ]\tthing\r\n+\t[ ]\r\n", (try toggleTaskLine(a, text, 1)).?);
+    try testing.expectEqualStrings("🍎\r\n> \t9)  [X]\tthing\r\n+\t[x]\r\n", (try toggleTaskLine(a, text, 2)).?);
+    for ([_][]const u8{ "- [x](https://example.com)", "- [a] name", "- [ ]suffix", "1. [x]word", "\\- [x] escaped" }) |line| {
+        try testing.expect(try toggleTaskLine(a, line, 0) == null);
+    }
+    try testing.expect(try toggleTaskLine(a, "~~~~\n~~~\n- [ ] literal\n~~~~", 2) == null);
+    const example = "- ```\n  - [ ] literal\n  ```\n- [ ] real";
+    try testing.expect(try toggleTaskLine(a, example, 1) == null);
+    try testing.expectEqualStrings("- ```\n  - [ ] literal\n  ```\n- [x] real", (try toggleTaskLine(a, example, 3)).?);
 }
 
 test "sources: counts, tree order, tags" {

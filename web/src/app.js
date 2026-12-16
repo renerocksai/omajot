@@ -2,6 +2,7 @@
 // Narrow screens show one pane at a time; wide screens show all three.
 import { Replica } from './replica.js'
 import { NoteEditor } from './editor.js'
+import { runScopeHandlers } from '@codemirror/view'
 import { renderMarkdown, toggleTaskEdit, escapeHtml, plainSnippet } from './markdown.js'
 import { Attachments } from './attach.js'
 import { icon } from './icons.js'
@@ -24,7 +25,8 @@ const state = {
   searchIds: null,
   current: null,
   createdHere: new Set(),
-  mode: store.get('mode', 'edit'), // edit | preview | split
+  preferredMode: store.get('mode', 'edit'), // edit | preview | split
+  mode: 'edit',
   sync: null,
   storage: 'unknown', // persisted | best-effort | unknown (storage.js)
 }
@@ -228,11 +230,17 @@ function renderEditorChrome() {
   $('[data-act="pin"]').title = n.pinned ? 'Unpin' : 'Pin'
 }
 
-function setMode(mode) {
-  if (mode === 'split' && narrow()) mode = 'preview'
+function setMode(requested) {
+  // A resize is temporary. Keep the preferred layout, and keep the editor
+  // visible if the window narrows in the middle of typing.
+  if (requested) {
+    state.preferredMode = requested
+    store.set('mode', requested)
+  }
+  let mode = state.preferredMode
+  if (mode === 'split' && narrow()) mode = document.activeElement === editor.view.contentDOM ? 'edit' : 'preview'
   state.mode = mode
   app.dataset.mode = mode
-  store.set('mode', mode)
   for (const b of document.querySelectorAll('.mode-btn')) {
     const next = nextMode()
     b.innerHTML = icon(next === 'edit' ? 'pencil' : next === 'split' ? 'split' : 'eye')
@@ -247,12 +255,16 @@ function nextMode() {
 }
 
 let previewTimer = 0
+let previewDoc = null
 function renderPreview(delay = 0) {
   clearTimeout(previewTimer)
   if (state.mode === 'edit' || !state.current) return
-  previewTimer = setTimeout(() => {
+  const paint = () => {
+    previewDoc = editor.view.state.doc
     $('.preview').innerHTML = renderMarkdown(editor.text, { resolveAttachment: attachments.resolve, title: true })
-  }, delay)
+  }
+  if (delay) previewTimer = setTimeout(paint, delay)
+  else paint()
 }
 
 // ------------------------------------------------------------------ actions
@@ -267,7 +279,9 @@ function selectSource(src) {
   closeSidebar()
 }
 
-function openNote(id, { focus = false } = {}) {
+function openNote(id, { focus = false, reload = false } = {}) {
+  // Re-selecting a note must not discard the cursor or undo history.
+  if (state.current === id && !reload) return go('editor')
   if (state.current && state.current !== id) closeCurrent()
   const reply = replica.call('open', { note: id })
   if (!reply.ok) return toast('Could not open the note: ' + reply.error)
@@ -276,7 +290,7 @@ function openNote(id, { focus = false } = {}) {
   render()
   renderPreview()
   go('editor')
-  if (focus) setTimeout(() => editor.focus(), 50)
+  if (focus) setTimeout(() => { if (state.current === id) editor.focus() }, 50)
 }
 
 // Closes the open note; a note created here and left empty goes to Trash.
@@ -286,6 +300,10 @@ function closeCurrent() {
   if (state.createdHere.has(id) && editor.text.trim() === '') replica.call('set', { note: id, trashed: true })
   replica.call('close', { note: id })
   state.current = null
+  clearTimeout(previewTimer)
+  previewDoc = null
+  $('.preview').replaceChildren()
+  $('.preview').scrollTop = 0
   editor.unload()
 }
 
@@ -537,8 +555,14 @@ function wire() {
       case 'move': return moveNote()
       case 'trash': return trashNote()
       case 'restore': return state.current && replica.request('set', { note: state.current, trashed: false })
-      case 'mode': return setMode(nextMode())
-      case 'checklist': return editor.checklist()
+      case 'mode':
+        setMode(nextMode())
+        // Focus in the tap handler, while mobile browsers allow a keyboard.
+        if (state.current && state.mode !== 'preview') editor.focus()
+        return
+      case 'checklist':
+        if (state.mode === 'preview') setMode(narrow() ? 'edit' : 'split')
+        return editor.checklist()
       case 'camera': return $('.file-input').click()
       case 'toggle-sidebar': return toggleSidebar()
       case 'close-sidebar': return closeSidebar()
@@ -568,11 +592,30 @@ function wire() {
     const box = e.target.closest('input.task')
     if (!box) return
     e.preventDefault()
+    // A remote patch or typing during the preview debounce can put a
+    // different task at this same offset. Refresh before accepting clicks.
+    if (!previewDoc?.eq(editor.view.state.doc)) return renderPreview()
     const edit = toggleTaskEdit(editor.text, +box.dataset.off)
-    if (edit) editor.edit(edit)
+    if (edit) {
+      editor.edit(edit)
+      renderPreview()
+      // Re-rendering removed the active checkbox. Mouse users can resume
+      // typing in split view. Keep keyboard and touch users on the same task.
+      if (state.mode === 'split' && e.detail && e.pointerType !== 'touch') editor.focus()
+      else $('.preview input.task[data-off="' + box.dataset.off + '"]')?.focus({ preventScroll: true })
+    }
   })
   document.addEventListener('keydown', (e) => {
     if ($('.modal-root.open')) return
+    // Preview checkboxes edit the same document. Route only history shortcuts
+    // to CodeMirror, leaving input fields and other shortcuts alone.
+    const inPreview = e.target.closest?.('.preview') || (e.target === document.body && app.dataset.view === 'editor')
+    if (inPreview && state.current && state.mode !== 'edit' && !e.defaultPrevented && !e.isComposing
+        && (e.metaKey || e.ctrlKey) && !e.altKey && /^[zy]$/i.test(e.key) && runScopeHandlers(editor.view, e, 'editor')) {
+      e.preventDefault()
+      renderPreview()
+      return
+    }
     const inText = e.target.closest?.('.cm-editor, input, textarea')
     if (e.key === '/' && !inText) { e.preventDefault(); $('.search input').focus() }
     if (e.key === 'Escape' && app.dataset.view === 'editor' && narrow()) back('list')
@@ -586,7 +629,7 @@ function wire() {
   addEventListener('pageshow', (e) => { if (e.persisted) replica.sync.resume() })
   addEventListener('online', () => replica.sync.online())
   addEventListener('offline', () => replica.sync.offline())
-  matchMedia('(max-width: 759px)').addEventListener('change', () => setMode(state.mode))
+  matchMedia('(max-width: 759px)').addEventListener('change', () => setMode())
 
   // Keep the editor toolbar above the on-screen keyboard (iOS overlays it).
   // Follow the visual viewport only while the keyboard shrinks it: iOS also
@@ -696,14 +739,14 @@ async function main() {
     resolveAttachment: (name) => attachments.resolve(name),
     onDocChanged: () => renderPreview(150),
     onError: (msg) => toast(msg),
-    reload: () => state.current && openNote(state.current),
+    reload: () => state.current && openNote(state.current, { reload: true }),
   })
   replica.on(onEvent)
   const { notes, folders } = replica.request('list')
   for (const n of notes) state.notes.set(n.id, n)
   state.folders = folders
   wire()
-  setMode(state.mode)
+  setMode()
   if (!narrow()) {
     const first = notesFor(notes, state.source, folders)[0]
     if (first) openNote(first.id)

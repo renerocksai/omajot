@@ -216,10 +216,12 @@ try {
   await wait(phone, () => window.omajot.editor.view.state.doc.toString().includes('- [x] eggs'))
   step('tapping a checkbox in the phone editor toggles it and syncs')
   await wait(phone, () => document.querySelectorAll('.cm-content .cm-task').length === 4)
-  await phone.evaluate(() => {
+  const tapBox = await phone.evaluate(() => {
     const box = [...document.querySelectorAll('.cm-content .cm-task')].find(b => b.closest('.cm-line').textContent.includes('bread'))
-    box.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+    const r = box.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
   })
+  await phone.touchscreen.tap(tapBox.x, tapBox.y)
   await wait(phone, () => window.omajot.editor.view.state.doc.toString().includes('- [x] bread'))
   await wait(desktop, () => window.omajot.editor.view.state.doc.toString().includes('- [x] bread'))
   await phone.evaluate(() => document.querySelector('.toolbar [data-act="mode"]').click())
@@ -336,6 +338,207 @@ try {
   await wait(tab2, () => window.omajot?.state.notes.size > 0 && !document.querySelector('.blocker'))
   await wait(desktop, () => document.querySelector('.blocker')?.textContent.includes('now open in another'))
   await shot(tab2, 'desktop-second-tab')
+
+  step('a CRLF note keeps its deliberate list gap, code examples and exact task offsets')
+  const body = 'List 🎉\r\n```md\r\n- [ ] example\r\n```\r\n- [ ] first\r\n\r\n- [x] second'
+  const id = await tab2.evaluate(text => window.omajot.replica.request('create', { folder: null, text }).note, body)
+  await tab2.waitForSelector(`.nrow[data-id="${id}"]`)
+  await tab2.click(`.nrow[data-id="${id}"]`)
+  await wait(tab2, id => window.omajot.editor.note === id, id)
+  await tab2.evaluate(() => {
+    while (document.querySelector('.app').dataset.mode !== 'split') document.querySelector('.p-editor .actions [data-act="mode"]').click()
+  })
+  await wait(tab2, () => document.querySelector('.preview')?.textContent.includes('second'))
+  assert.equal(await tab2.$$eval('.cm-task', boxes => boxes.length), 2)
+  assert.equal(await tab2.$$eval('.preview input.task', boxes => boxes.length), 2)
+  await tab2.evaluate(() => window.omajot.editor.focus(true))
+  await tab2.keyboard.down('Control'); await tab2.keyboard.press('a'); await tab2.keyboard.up('Control')
+  await tab2.keyboard.press('Backspace')
+  assert.equal(await editorText(tab2), '')
+  await tab2.keyboard.down('Control'); await tab2.keyboard.press('z'); await tab2.keyboard.up('Control')
+  assert.equal(await editorText(tab2), body.replaceAll('\r\n', '\n'))
+  await wait(tab2, () => document.querySelectorAll('.preview input.task').length === 2)
+  await tab2.click('.preview input.task:not([checked])')
+  const checked = body.replace('[ ] first', '[x] first')
+  const displayed = checked.replaceAll('\r\n', '\n')
+  assert.equal(await editorText(tab2), displayed)
+  await tab2.evaluate(() => window.omajot.editor.focus(true))
+  await tab2.keyboard.press('Enter')
+  assert.equal(await editorText(tab2), displayed + '\n- [ ] ')
+  await tab2.keyboard.press('Enter')
+  assert.equal(await editorText(tab2), displayed + '\n')
+  await tab2.keyboard.down('Control'); await tab2.keyboard.press('z'); await tab2.keyboard.up('Control')
+  assert.equal(await editorText(tab2), displayed + '\n- [ ] ')
+  await tab2.keyboard.type('third')
+  await settled(tab2)
+  const syncedHead = await tab2.evaluate(() => window.omajot.state.sync.head)
+  await wait(phone, head => window.omajot.state.sync.head >= head, syncedHead)
+  const saved = await phone.evaluate(note => {
+    const { replica } = window.omajot
+    const { text } = replica.request('open', { note })
+    replica.request('close', { note })
+    return text
+  }, id)
+  assert.equal(saved, checked + '\r\n- [ ] third', 'the other replica received the exact Markdown')
+
+  step('a list pasted into a fresh bullet replaces the marker without adding gaps')
+  await tab2.keyboard.press('Enter')
+  await tab2.evaluate(() => {
+    const dt = new DataTransfer()
+    dt.setData('text/html', '<ul><li>four</li><li>five</li></ul>')
+    window.omajot.editor.view.contentDOM.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }))
+  })
+  assert.equal(await editorText(tab2), displayed + '\n- [ ] third\n- four\n- five')
+  for (const type of ['text/markdown', 'text/plain']) {
+    await tab2.keyboard.press('Enter')
+    await tab2.evaluate(type => {
+      const dt = new DataTransfer()
+      dt.setData(type, '- six\r\n- seven')
+      window.omajot.editor.view.contentDOM.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }))
+    }, type)
+    assert.equal(await editorText(tab2), displayed + '\n- [ ] third\n- four\n- five\n- six\n- seven', type)
+    await tab2.keyboard.down('Control'); await tab2.keyboard.press('z'); await tab2.keyboard.up('Control')
+    assert.equal(await editorText(tab2), displayed + '\n- [ ] third\n- four\n- five\n- ')
+    await tab2.keyboard.down('Control'); await tab2.keyboard.press('z'); await tab2.keyboard.up('Control')
+  }
+
+  step('leaving a quoted list removes each empty marker in place')
+  await tab2.keyboard.press('Enter')
+  await tab2.keyboard.press('Enter')
+  await tab2.keyboard.type('> - first')
+  const quoted = await editorText(tab2)
+  assert.ok(quoted.endsWith('\n> - first'))
+  for (const marker of ['> - ', '> ', '']) {
+    await tab2.keyboard.press('Enter')
+    assert.equal(await editorText(tab2), quoted + '\n' + marker)
+  }
+  await tab2.keyboard.down('Control'); await tab2.keyboard.press('z'); await tab2.keyboard.up('Control')
+  assert.equal(await editorText(tab2), quoted + '\n> ')
+  await tab2.keyboard.press('Backspace')
+  assert.equal(await editorText(tab2), quoted + '\n')
+
+  step('desktop and phone keep tight rows, one deliberate gap, and a visible empty bullet')
+  const rows = '- alpha\n- beta\n\n- gamma\n- delta'
+  const note = await tab2.evaluate(text => window.omajot.replica.request('create', { text }).note, rows)
+  const selector = '.nrow[data-id="' + note + '"]'
+  await tab2.waitForSelector(selector)
+  await tab2.locator(selector).click()
+  await tab2.evaluate(() => window.omajot.editor.focus(true))
+  await tab2.keyboard.press('Enter')
+  assert.equal(await editorText(tab2), rows + '\n- ')
+  // Clicking the selected row must not discard the editor's undo history.
+  await tab2.locator(selector).click()
+  await tab2.evaluate(() => window.omajot.editor.focus(true))
+  await tab2.keyboard.down('Control'); await tab2.keyboard.press('z'); await tab2.keyboard.up('Control')
+  assert.equal(await editorText(tab2), rows)
+  await tab2.keyboard.press('Enter')
+  await settled(tab2)
+  await phone.waitForSelector(selector)
+  await phone.locator(selector).click()
+  await view(phone, 'editor')
+  await wait(phone, expected => window.omajot.editor.text === expected, rows + '\n- ')
+  if (await phone.$eval('.app', el => el.dataset.mode === 'edit')) await phone.tap('.toolbar [data-act="mode"]')
+  for (const [label, page] of [['desktop', tab2], ['phone', phone]]) {
+    await wait(page, () => document.querySelectorAll('.preview li').length === 5)
+    const rects = await page.$$eval('.preview li', items => items.map(el => {
+      const { top, bottom, height } = el.getBoundingClientRect()
+      return { top, bottom, height }
+    }))
+    for (const [i, rect] of rects.entries()) {
+      assert.ok(rect.height > 0 && Math.abs(rect.height - rects[0].height) < 1, label + ' item height ' + i)
+      if (i) {
+        const gap = rect.top - rects[i - 1].bottom
+        assert.ok(i === 2 ? gap > 5 : Math.abs(gap) < 1, label + ' gap ' + i + ': ' + gap)
+      }
+    }
+    await shot(page, label + '-list-spacing')
+  }
+  await phone.tap('.toolbar [data-act="mode"]')
+  await phone.evaluate(() => window.omajot.editor.focus(true))
+  await phone.keyboard.press('Enter')
+  assert.equal(await editorText(phone), rows + '\n')
+  await wait(tab2, expected => window.omajot.editor.text === expected, rows + '\n')
+
+  step('a stale preview cannot toggle a different task after an edit')
+  await tab2.evaluate(() => {
+    const editor = window.omajot.editor
+    editor.edit({ pos: 0, del: editor.text.length, ins: '- [ ] old' })
+  })
+  await wait(tab2, () => document.querySelector('.preview input.task') && document.querySelector('.preview').textContent.includes('old'))
+  const afterClick = await tab2.evaluate(() => {
+    const editor = window.omajot.editor
+    editor.edit({ pos: 0, del: 0, ins: '- [ ] new\n' })
+    document.querySelector('.preview input.task').click()
+    return editor.text
+  })
+  assert.equal(afterClick, '- [ ] new\n- [ ] old')
+  await tab2.click('.preview input.task')
+  assert.equal(await editorText(tab2), '- [x] new\n- [ ] old')
+  await settled(tab2)
+
+  step('an attachment that finishes after switching notes never lands in the new note')
+  await tab2.evaluate(() => {
+    const file = new File(['slow'], 'slow.txt', { type: 'text/plain' })
+    const pending = new Promise(resolve => { window.finishRead = resolve })
+    file.arrayBuffer = async () => { await pending; return Blob.prototype.arrayBuffer.call(file) }
+    window.pendingPaste = window.omajot.editor.insertFiles([file])
+  })
+  await tab2.click('.p-list [data-act="new-note"]')
+  await tab2.waitForSelector('.cm-content:focus')
+  await tab2.keyboard.type('Separate note')
+  await tab2.evaluate(async () => { window.finishRead(); await window.pendingPaste })
+  assert.equal(await editorText(tab2), 'Separate note')
+
+  step('switching modes and resizing preserve typing, and task clicks have their own undo')
+  const modeButton = '.p-editor .actions [data-act="mode"]'
+  const shortcut = async key => {
+    await tab2.keyboard.down('Control')
+    await tab2.keyboard.press(key)
+    await tab2.keyboard.up('Control')
+  }
+  const task = '- [ ] try `code`'
+  await tab2.click('.p-list [data-act="new-note"]')
+  await tab2.waitForSelector('.cm-content:focus')
+  await tab2.keyboard.type(task)
+  if (await tab2.$eval('.app', el => el.dataset.mode === 'edit')) await tab2.click(modeButton)
+  await tab2.click(modeButton)
+  assert.equal(await tab2.$eval('.app', el => el.dataset.mode), 'preview')
+  await tab2.click('.preview input.task')
+  assert.equal(await editorText(tab2), task.replace('[ ]', '[x]'))
+  await shortcut('z')
+  assert.equal(await editorText(tab2), task)
+  await shortcut('y')
+  assert.equal(await editorText(tab2), task.replace('[ ]', '[x]'))
+  await shortcut('z')
+  await tab2.click(modeButton) // preview → edit
+  await tab2.keyboard.press('Enter')
+  assert.equal(await editorText(tab2), task + '\n- [ ] ')
+  await tab2.click(modeButton) // edit → split
+  await tab2.keyboard.type('next')
+  await tab2.setViewport({ width: 700, height: 800 })
+  await wait(tab2, () => window.omajot.state.mode === 'edit')
+  await tab2.keyboard.type(' item')
+  await tab2.setViewport({ width: 1280, height: 800 })
+  await wait(tab2, () => window.omajot.state.mode === 'split')
+  assert.equal(await tab2.evaluate(() => localStorage.getItem('omajot.mode')), 'split')
+  const typed = task + '\n- [ ] next item'
+  assert.equal(await editorText(tab2), typed)
+  await wait(tab2, () => document.querySelector('.preview').textContent.includes('next item'))
+  await tab2.click('.preview input.task')
+  await shortcut('z')
+  assert.equal(await editorText(tab2), typed)
+
+  step('phone preview → edit accepts the very next key at the saved cursor')
+  await phone.tap('.toolbar [data-act="new-note"]')
+  await phone.waitForSelector('.cm-content:focus')
+  await phone.keyboard.type('- phone')
+  await phone.tap('.toolbar [data-act="mode"]')
+  assert.equal(await phone.$eval('.app', el => el.dataset.mode), 'preview')
+  await phone.tap('.toolbar [data-act="mode"]')
+  await phone.keyboard.press('Enter')
+  assert.equal(await editorText(phone), '- phone\n- ')
+  await settled(phone)
+  await settled(tab2)
 
   console.log('E2E PASS; screenshots in', shots)
 } catch (e) {

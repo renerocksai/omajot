@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../Model.mjs" as Model
 
@@ -45,7 +46,7 @@ Panel {
       contentMargin: 0
       sidebarWidth: Style.space(190)
       listWidth: Style.space(240)
-      foreground: root.bar ? root.bar.foreground : Color.foreground
+      foreground: root.bar ? root.bar.foreground : Commons.Color.foreground
       fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
       editorFontSize: root.editorFontSize
       onCloseRequested: root.close()

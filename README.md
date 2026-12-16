@@ -283,6 +283,7 @@ zig build -Doptimize=safe -Dstrip=true   # the release build
 zig build verify          # native unit tests, binary, WASM and formatting
 zig build wasm            # zig-out/web/core.wasm
 npm test                  # plugin model tests (+ a Qt JS engine smoke test)
+tools/desktop-e2e.sh      # Omarchy and QtTest, isolated dropdown and window
 cd web && npm ci && npm run build && npm test && npm run e2e
 python3 tools/build_site.py   # the documentation site, into _site/
 ```

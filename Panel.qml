@@ -1,6 +1,6 @@
 import QtQuick
 import Quickshell
-import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.mjs" as Model
 import "qml"
@@ -39,7 +39,7 @@ Item {
     id: window
     visible: root.opened
     title: "omajot"
-    color: Color.background
+    color: Commons.Color.background
     implicitWidth: 1180
     implicitHeight: 760
     minimumSize: Qt.size(760, 480)

@@ -142,8 +142,7 @@ Item {
     var refs = docRefs[note] || 0
     docRefs[note] = refs + 1
     if (docs[note]) {
-      var text = docs[note].text
-      Qt.callLater(function() { root.docReset(note, text) })
+      Qt.callLater(function() { if (root.docs[note]) root.docReset(note, root.docText(note)) })
       return
     }
     if (refs === 0) loadDoc(note)
@@ -159,7 +158,7 @@ Item {
       var existing = root.docs[note]
       if (existing) Model.docReset(existing, reply.text, reply.seq, reply.pseq)
       else root.docs[note] = Model.newDoc(note, reply.text, reply.seq, reply.pseq)
-      root.docReset(note, String(reply.text || ""))
+      root.docReset(note, root.docText(note))
     })
   }
 
@@ -172,8 +171,17 @@ Item {
     request("close", { note: note }, null)
   }
 
+  // The daemon, pending edits and undo stack count source UTF-16 units.
+  // Both views work with LF offsets. Give the preview the same Markdown
+  // as the web renderer, even for pasted nonbreaking spaces.
   function docText(note) {
-    return docs[note] ? docs[note].text : ""
+    return docs[note] ? Model.displayText(docs[note].text) : ""
+  }
+
+  // Match TextEdit.PlainText when diffing so an unrelated keystroke cannot
+  // turn a nonbreaking space or paragraph separator into a source edit.
+  function editorText(note) {
+    return docText(note).replace(/\u00a0/g, " ").replace(/[\u2028\u2029]/g, "\n")
   }
 
   function sendEdit(doc, edit) {
@@ -190,10 +198,10 @@ Item {
   function localChange(note, newText, caret, origin) {
     var doc = docs[note]
     if (!doc) return
-    var edit = Model.docLocalEdit(doc, newText, Date.now(), caret)
+    var edit = Model.diffText(editorText(note), newText, caret)
     if (!edit) return
-    sendEdit(doc, edit)
-    docPatched(note, [{ pos: edit.pos, del: edit.del, ins: edit.ins }], origin, -1)
+    sendEdit(doc, Model.docApplyLocal(doc, Model.sourceEdit(doc.text, edit), Date.now()))
+    docPatched(note, [edit], origin, -1)
   }
 
   // An edit decided by code (list continuation, toggles, paste). No view has
@@ -202,11 +210,11 @@ Item {
   function applyEdit(note, edit, caret) {
     var doc = docs[note]
     if (!doc) return -1
-    var out = Model.docApplyLocal(doc, edit, Date.now())
+    var out = Model.docApplyLocal(doc, Model.sourceEdit(doc.text, edit), Date.now())
     if (!out) return -1
     sendEdit(doc, out)
-    var where = caret === undefined ? out.pos + out.ins.length : caret
-    docPatched(note, [{ pos: out.pos, del: out.del, ins: out.ins }], null, where)
+    var where = caret === undefined ? edit.pos + edit.ins.length : caret
+    docPatched(note, [edit], null, where)
     return where
   }
 
@@ -216,22 +224,33 @@ Item {
   function runHistory(note, forward) {
     var doc = docs[note]
     if (!doc) return -1
+    var before = doc.text
     var out = forward ? Model.docRedo(doc) : Model.docUndo(doc)
     if (!out) return -1
     sendEdit(doc, out)
-    docPatched(note, [{ pos: out.pos, del: out.del, ins: out.ins }], null, out.caret)
-    return out.caret
+    var caret = Model.displayOffset(doc.text, out.caret)
+    docPatched(note, [Model.displayEdit(before, out)], null, caret)
+    return caret
   }
 
   function applyPatch(msg) {
     var doc = docs[msg.note]
     if (!doc) return
+    var before = doc.text
     var result = Model.docApplyPatch(doc, msg, Date.now())
     if (result.resync) {
       resync(msg.note)
       return
     }
-    if (result.pieces.length > 0) docPatched(msg.note, result.pieces, null, -1)
+    if (result.pieces.length > 0) {
+      var pieces = []
+      for (var i = 0; i < result.pieces.length; i++) {
+        var piece = result.pieces[i]
+        pieces.push(Model.displayEdit(before, piece))
+        if (i + 1 < result.pieces.length) before = Model.applyEdit(before, piece)
+      }
+      docPatched(msg.note, pieces, null, -1)
+    }
     verifyTimer.restart()
   }
 
@@ -264,7 +283,7 @@ Item {
       if (String(reply.text) === expected) return
       console.warn("omajot: note " + doc.note + " drifted from the daemon; reloading")
       Model.docReset(doc, reply.text, reply.seq, reply.pseq)
-      root.docReset(doc.note, String(reply.text || ""))
+      root.docReset(doc.note, root.docText(doc.note))
     })
   }
 
@@ -315,13 +334,16 @@ Item {
   // Clipboard → markdown (images become attachments), then an ordinary edit
   // replacing the selection.
   function paste(note, selStart, selEnd, callback) {
-    request("paste", { note: note, pos: selStart }, function(reply) {
+    var doc = docs[note]
+    if (!doc) return
+    var before = doc.text
+    request("paste", { note: note, pos: Model.sourceOffset(before, selStart) }, function(reply) {
       if (!reply.ok || !reply.ins) return
       var a = Math.min(selStart, selEnd)
       var b = Math.max(selStart, selEnd)
-      // The view may have moved on to another note meanwhile.
-      if (!root.docs[note] || b > root.docs[note].text.length) return
-      var caret = root.applyEdit(note, { pos: a, del: b - a, ins: String(reply.ins) })
+      // Never replace a stale selection after a slow clipboard conversion.
+      if (root.docs[note] !== doc || doc.text !== before) return
+      var caret = root.applyEdit(note, Model.pasteEdit(root.docText(note), a, b, String(reply.ins)))
       if (callback) callback(caret)
     })
   }

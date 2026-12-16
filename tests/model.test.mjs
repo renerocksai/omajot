@@ -443,9 +443,9 @@ test("previewHtml: checkboxes are task links for their line in the whole note", 
 test("previewHtml keeps list groups, empty markers and source lines for mixed tasks", () => {
   const src = "- a\n- \n\n- [ ] b\n  - [x] child\n\n- [ ] d\n\n1. [ ] e\n2. f"
   const out = M.previewHtml(src, { startLine: 10 })
-  assert.match(out, /<ul[^>]*><li>a<\/li><li>&nbsp;<\/li><\/ul>/)
+  assert.match(out, /&bull;<\/td><td>a<\/td><\/tr><tr><td[^>]*>&bull;<\/td><td>&nbsp;<\/td><\/tr><\/table>/)
   assert.deepEqual([...out.matchAll(/href="task:(\d+)"/g)].map(m => +m[1]), [13, 14, 16, 18])
-  assert.equal(out.match(/<table width="100%"/g).length, 4)
+  assert.equal(out.match(/<table width="100%"/g).length, 5)
   assert.match(out, /<\/table><p[^>]*>&nbsp;<\/p>.*<table/)
   assert.match(out, />1\.<\/td><td><a href="task:18"/)
   assert.match(out, />2\.<\/td><td>f<\/td>/)

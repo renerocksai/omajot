@@ -73,6 +73,17 @@ QtObject {
     }
     check("visible task links", Object.keys(hits), ["0", "1", "3", "5", "7"])
     check("quoted task edit", Model.applyEdit(note, Model.toggleTaskAtLine(note, 7)), note.replace("[ ] q", "[x] q"))
+    // Adding a checkbox to one group must not shift all its bullet text
+    // to the left compared with the plain group above.
+    height = previewHeight("- [A](https://a)\n- B\n\n- [A](https://b)\n- [ ] C")
+    var left = {}
+    for (var row = 0; row < height; row += 2) {
+      for (var col = 0; col < 80; col++) {
+        var link = preview.linkAt(col, row)
+        if (link && !left[link]) left[link] = col
+      }
+    }
+    check("mixed group alignment", left["https://a"] > 0 && left["https://a"] === left["https://b"], true)
     check("format", Model.formatUpdated(Date.now() - 120000, Date.now()), "2m ago")
     check("glyph", Model.GLYPH.pin.charCodeAt(0), 0xf08d)
     console.log(failures.length === 0 ? "V4 SMOKE PASS" : "V4 SMOKE FAIL " + failures.join(" | "))

@@ -954,26 +954,15 @@ export function previewHtml(markdown, options) {
   html = html.replace(/<li class="task-item">/g, "<li>")
   html = transformLists(html, function (tag, attrs, items, gapAfter, depth) {
     const box = /^(<a href="task:[^"]*"[^>]*><span[^>]*>[^<]*<\/span><\/a>)(?:&nbsp;)*\s*/
-    // Inside a native Qt list a block's background extends behind its
-    // bullet, turning a 3px quote bar into a wide stripe. Give these
-    // blocks the same separate marker column as checklists.
-    const tableLayout = items.some(function (item) { return box.test(item.body) || /<(?:blockquote|pre|hr|table)\b/.test(item.body) })
-    if (!tableLayout) {
-      // Qt drops empty <li> nodes, including a bullet just made by Enter.
-      const style = ' style="margin-top:0;margin-bottom:' + (gapAfter ? gap : 0) + 'px;color:' + text + '">'
-      return "<" + tag + attrs + style + items.map(function (item) {
-        return "<li" + item.attrs + ">" + (item.body || "&nbsp;") + "</li>"
-      }).join("") + "</" + tag + ">"
-    }
-    // Qt draws a bullet whatever list-style-type says: a checklist becomes a
-    // table, checkbox | text. Wrapped lines and nested lists (in the text
-    // cell) then indent under the text.
+    // Qt's native list indent differs from a checklist table's. Use one
+    // marker column for all groups so adding a task cannot shift its
+    // neighbours or make wrapped lines run under their bullet.
     const start = /start="(\d+)"/.exec(attrs)
     const first = start ? Number(start[1]) : 1
     const markerWidth = tag === "ol" ? 1 + String(first + items.length - 1).length * 0.7 : 1.7
     const rows = items.map(function (item, index) {
       const m = box.exec(item.body)
-      let body = m ? item.body.slice(m[0].length) : item.body
+      let body = m ? item.body.slice(m[0].length) : item.body || "&nbsp;"
       let marker = m ? m[1] : "&bull;"
       if (tag === "ol") {
         marker = first + index + "."

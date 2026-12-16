@@ -26,8 +26,10 @@ ShellRoot {
     }
   }
   FloatingWindow {
-    implicitWidth: root.dropdown ? 1000 : 1180
-    implicitHeight: root.dropdown ? 600 : 760
+    // Offscreen windows can keep their initial size for their lifetime.
+    // Exercise the real viewport dimensions inside a fixed-size host.
+    implicitWidth: 1180
+    implicitHeight: 760
     visible: true
     color: Commons.Color.background
     O.NoteEditor {
@@ -40,7 +42,8 @@ ShellRoot {
     }
     O.NotesView {
       id: view
-      anchors.fill: parent
+      width: root.dropdown ? 1000 : 1180
+      height: root.dropdown ? 600 : 760
       service: service
       active: true
       showWindowButton: root.dropdown

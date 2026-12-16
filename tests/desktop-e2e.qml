@@ -11,6 +11,7 @@ ShellRoot {
   id: root
   property bool dropdown: true
   property string note: ""
+  property var temporaryService: null
   readonly property string original: "Test\u00a0📒\r\n\r\n- alpha\r\n- beta\r\n\r\n- gamma\r\n- delta"
   readonly property string task: "\r\n- [ ] reply"
 
@@ -32,6 +33,18 @@ ShellRoot {
     implicitHeight: 760
     visible: true
     color: Commons.Color.background
+    // Rescanning plugins detaches the service just before unloading the
+    // widget. The test runner fails on callbacks into a destroyed view.
+    Loader {
+      id: temporary
+      active: false
+      sourceComponent: O.NotesView {
+        visible: false
+        width: 1000
+        height: 600
+        service: root.temporaryService
+      }
+    }
     O.NoteEditor {
       id: other
       service: service
@@ -162,6 +175,16 @@ ShellRoot {
         root.check(service.docText(view.selectedNoteId) === "a\n- four\n- five", "paste into fresh marker")
         root.press(Qt.Key_Z, Qt.ControlModifier)
         root.check(service.docText(view.selectedNoteId) === "a\n- ", "undo list paste")
+        root.temporaryService = service
+        temporary.active = true
+        temporary.item.selectNote(root.note)
+        break
+      case 8:
+        root.check(temporary.item.selectedNoteId === root.note, "selection before unloading")
+        root.temporaryService = null
+        temporary.active = false
+        break
+      case 9:
         if (root.dropdown) {
           root.dropdown = false
           step = 0

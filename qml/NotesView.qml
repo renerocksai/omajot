@@ -197,7 +197,14 @@ FocusScope {
     }
     if (indexOfNote(selectedNoteId) < 0) selectFirstNote()
   }
-  onVisibleNotesChanged: Qt.callLater(root.reconcileSelection)
+  // Coalesce index updates, but cancel the pending selection work with
+  // this view when the shell unloads the plugin during a rescan.
+  onVisibleNotesChanged: selectionTimer.restart()
+  Timer {
+    id: selectionTimer
+    interval: 0
+    onTriggered: root.reconcileSelection()
+  }
 
   // --- actions ------------------------------------------------------------------
 

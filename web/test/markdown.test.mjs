@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { renderMarkdown, renderInline, attachmentName, toggleTaskEdit, plainSnippet } from '../src/markdown.js'
+import { renderMarkdown, renderInline, attachmentImages, attachmentName, toggleTaskEdit, plainSnippet, fencedLineIndices } from '../src/markdown.js'
 
 const SHA = 'a'.repeat(64)
 
@@ -26,6 +26,18 @@ test('attachments map to blob urls, in images and links', () => {
   assert.match(custom, new RegExp(`href="blob:x/${SHA}.pdf"`))
 })
 
+test('editor and Qt image ranges skip escapes and inline code, preserve UTF-16 offsets', () => {
+  const image = '![shot](<attachments/' + SHA + '.webp> "title")'
+  const escaped = '![a\\]b](attachments/' + SHA + '.png)'
+  const line = '📷 \\' + image + ' `' + image + '` ' + image + ' ' + escaped
+  const images = attachmentImages(line)
+  assert.deepEqual(images.map(i => [line.slice(i.from, i.to), i.alt, i.name]), [
+    [image, 'shot', SHA + '.webp'], [escaped, 'a]b', SHA + '.png']
+  ])
+  assert.equal(images[0].from, line.lastIndexOf(image))
+  assert.equal(attachmentName('attachments/' + SHA + '.toolongextension'), null)
+})
+
 test('single newlines are line breaks, blank lines split paragraphs', () => {
   assert.equal(renderMarkdown('a\nb\n\nc'), '<p>a<br>b</p><p>c</p>')
 })
@@ -40,6 +52,13 @@ test('hashtags render, headings and code do not', () => {
 test('nested lists and ordered lists', () => {
   const html = renderMarkdown('- one\n  - nested\n- two\n\n1. a\n2. b')
   assert.equal(html, '<ul><li>one<ul><li>nested</li></ul></li><li>two</li></ul><ol><li>a</li><li>b</li></ol>')
+})
+
+test('very deep quotes keep the remaining text readable without overflowing the call stack', () => {
+  const html = renderMarkdown('> '.repeat(4000) + '<literal>\n\n- [ ] after')
+  assert.ok(html.includes('&lt;literal&gt;'))
+  assert.equal((html.match(/<blockquote>/g) || []).length, 32)
+  assert.match(html, /data-off="8013"/)
 })
 
 test('task list checkboxes carry the source offset of [', () => {
@@ -109,6 +128,16 @@ test('blocks end cleanly before following text', () => {
     '<table><thead><tr><th>A</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table><p>text</p>')
 })
 
+test('a table keeps escaped pipes and stops before a task containing a pipe', () => {
+  const src = 'A | Amount\n---|---:\nx\\|y | `a\\|b`\n- [ ] note | body'
+  const html = renderMarkdown(src)
+  assert.match(html, /<td>x\|y<\/td><td style="text-align:right"><code>a\|b<\/code><\/td>/)
+  assert.match(html, /<\/table><ul><li class="task-item">/)
+  assert.match(html, new RegExp('data-off="' + src.indexOf('[ ]') + '"> note \\| body'))
+  assert.equal(renderMarkdown('a | b\n---'), '<h2>a | b</h2>')
+  assert.doesNotMatch(renderMarkdown('a | b\n---|---|---'), /<table>/)
+})
+
 test('hard breaks, escapes and link targets with parentheses', () => {
   assert.equal(renderMarkdown('a\\\nb'), '<p>a<br>b</p>')
   assert.equal(renderMarkdown('a  \nb'), '<p>a<br>b</p>')
@@ -120,10 +149,57 @@ test('hard breaks, escapes and link targets with parentheses', () => {
   assert.equal(renderInline('`a ``b`` c`'), '<code>a ``b`` c</code>')
 })
 
-test('ordered list start, nested tasks, loose lists', () => {
+test('ordered list start, nested tasks and empty items', () => {
   assert.equal(renderMarkdown('3. c\n4. d'), '<ol start="3"><li>c</li><li>d</li></ol>')
-  assert.equal(renderMarkdown('- a\n\n- b'), '<ul><li><p>a</p></li><li><p>b</p></li></ul>')
+  assert.equal(renderMarkdown('- a\n- \n- b'), '<ul><li>a</li><li></li><li>b</li></ul>')
+  assert.equal(renderMarkdown('Title\n- ', { title: true }), '<p class="title">Title</p><ul><li></li></ul>')
+  assert.equal(renderMarkdown('Body\n- \nnext'), '<p>Body</p><ul><li></li></ul><p>next</p>')
+  assert.equal(renderMarkdown('Heading\n-'), '<h2>Heading</h2>')
   assert.match(renderMarkdown('- [ ] top\n  - [x] sub'), /<li class="task-item">.*top<ul><li class="task-item done">.*sub<\/li><\/ul><\/li>/)
+})
+
+test('a blank between list items separates only those groups and respects a restart', () => {
+  assert.equal(renderMarkdown('- a\n\n- b'), '<ul><li>a</li></ul><ul><li>b</li></ul>')
+  for (const gap of ['\n\n', '\n \t\n', '\n\n\n']) {
+    assert.equal(renderMarkdown('- a\n- b' + gap + '- c\n- d\n'),
+      '<ul><li>a</li><li>b</li></ul><ul><li>c</li><li>d</li></ul>')
+  }
+  assert.equal(renderMarkdown('1) a\n2) b\n\n1) c\n\n7. restart'),
+    '<ol><li>a</li><li>b</li></ol><ol><li>c</li></ol><ol start="7"><li>restart</li></ol>')
+  const src = '# Hello 🎉\r\n- [x] first\r\n\r\n- [ ] second'
+  const html = renderMarkdown(src)
+  assert.match(html, /^<h1>Hello 🎉<\/h1>.*first<\/li><\/ul><ul><li class="task-item">/)
+  assert.deepEqual([...html.matchAll(/data-off="(\d+)"/g)].map(m => +m[1]), [src.indexOf('[x]'), src.indexOf('[ ]')])
+})
+
+test('nested gaps stay local to their item, including quoted lists and indented paragraphs', () => {
+  assert.equal(renderMarkdown('- a\n- b\n  - nested\n\n  - new\n- c'),
+    '<ul><li>a</li><li>b<ul><li>nested</li></ul><ul><li>new</li></ul></li><li>c</li></ul>')
+  assert.equal(renderMarkdown('- a\n- b\n\n  second\n- c'),
+    '<ul><li>a</li><li><p>b</p><p>second</p></li><li>c</li></ul>')
+  assert.equal(renderMarkdown('> - a\n> - b\n>\n> - c'),
+    '<blockquote><ul><li>a</li><li>b</li></ul><ul><li>c</li></ul></blockquote>')
+})
+
+test('spaced thematic rules take precedence over bullets, even immediately after a list', () => {
+  for (const rule of ['- - -', '* * *', '_ _ _', '  -  -  -  ']) {
+    assert.equal(renderMarkdown(rule), '<hr>')
+  }
+  assert.equal(renderMarkdown('- a\n- - -\n- b'), '<ul><li>a</li></ul><hr><ul><li>b</li></ul>')
+})
+
+test('fences retain info, reject short or mismatched closers and preserve literal blank lines', () => {
+  const src = '````md linenos\n```\n~~~\n- [ ] sample\n\n\n`````\n- end'
+  assert.equal(renderMarkdown(src),
+    '<pre><code class="language-md">```\n~~~\n- [ ] sample\n\n</code></pre><ul><li>end</li></ul>')
+  assert.deepEqual([...fencedLineIndices(src.split('\n'))], [0, 1, 2, 3, 4, 5, 6])
+  assert.equal(renderMarkdown('~~~js other\r\nconst a = 1\r\n~~~\r\ntext'),
+    '<pre><code class="language-js">const a = 1</code></pre><p>text</p>')
+  assert.equal(renderMarkdown('- sample\n    ```\n    x\n\n\n    y\n    ```\n- next'),
+    '<ul><li>sample<pre><code>x\n\n\ny</code></pre></li><li>next</li></ul>')
+  assert.deepEqual([...fencedLineIndices(['- item', '    ```', '    x', '    ```', '- next'])], [1, 2, 3])
+  assert.deepEqual([...fencedLineIndices(['> ~~~js', '> - [ ] in code', '> ~~~', '- [ ] next'])], [0, 1, 2])
+  assert.deepEqual([...fencedLineIndices(['- ```', '  x', '- sibling'])], [0, 1])
 })
 
 test('plainSnippet: list markup, tables and emphasis go', () => {

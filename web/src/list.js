@@ -1,21 +1,38 @@
 // Markdown editing shared by CodeMirror and the Qt source editor. Work on
 // just the current line: a gap elsewhere in the list never changes Enter.
-const PREFIX = /^((?:[ \t]*>)+[ \t]?)?([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+)(?:(\[[ xX]\])(?:[ \t]+|$))?/
+const QUOTE = /^(?:[ \t]*>)+[ \t]?/
+const PREFIX = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+)(?:(\[[ xX]\])(?:[ \t]+|$))?/
 const RULE = /^([-*_])(?:[ \t]*\1){2,}[ \t]*$/
 
 export function listPrefix(line) {
-  const m = PREFIX.exec(line)
+  const quote = QUOTE.exec(line)?.[0] || ''
+  const m = PREFIX.exec(line.slice(quote.length))
   if (!m) return null
-  const quote = m[1] || ''
-  if (RULE.test(line.slice(quote.length + m[2].length))) return null
-  return { quote, indent: m[2], marker: m[3], space: m[4], task: m[5] || '', length: m[0].length }
+  if (RULE.test(line.slice(quote.length + m[1].length))) return null
+  return { quote, indent: m[1], marker: m[2], space: m[3], task: m[4] || '', length: quote.length + m[0].length }
+}
+
+// After exiting a quoted list the caret is on an empty quote. Each
+// subsequent Enter or Backspace removes one level on that same row.
+function editQuote(line, caret, backspace) {
+  const quote = QUOTE.exec(line)?.[0]
+  if (!quote || caret < quote.length) return null
+  const empty = caret === line.length && !line.slice(quote.length).trim()
+  if (empty || (backspace && caret === quote.length)) {
+    const last = quote.lastIndexOf('>')
+    const pos = last === quote.indexOf('>') ? 0 : last
+    return { edit: { pos, del: caret - pos, ins: '' }, caret: pos }
+  }
+  if (backspace) return null
+  return { edit: { pos: caret, del: 0, ins: '\n' + quote }, caret: caret + 1 + quote.length }
 }
 
 // The edit and caret are relative to the line start. An empty marker exits
 // the list in place, keeping a surrounding quote, with no extra newline.
 export function continueListLine(line, caret) {
   const p = listPrefix(line)
-  if (!p || caret < p.length) return null
+  if (!p) return editQuote(line, caret, false)
+  if (caret < p.length) return null
   if (line.slice(p.length).trim() === '' && caret === line.length) {
     return { edit: { pos: p.quote.length, del: line.length - p.quote.length, ins: '' }, caret: p.quote.length }
   }
@@ -28,7 +45,8 @@ export function continueListLine(line, caret) {
 // exits exactly as Enter would, with no invisible spacer left on the line.
 export function removeListPrefix(line, caret) {
   const p = listPrefix(line)
-  if (!p || caret !== p.length) return null
+  if (!p) return editQuote(line, caret, true)
+  if (caret !== p.length) return null
   const pos = p.quote.length + (caret === line.length ? 0 : p.indent.length)
   return { edit: { pos, del: caret - pos, ins: '' }, caret: pos }
 }

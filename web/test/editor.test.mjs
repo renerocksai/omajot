@@ -57,6 +57,27 @@ test('empty bullets and task markers exit cleanly, including the second item', (
   assert.equal(v.text, '- one\ntwo')
 })
 
+test('a quoted list exits one level per Enter or Backspace without creating another row', () => {
+  for (const key of ['Enter', 'Backspace']) {
+    const source = '> > - first'
+    const v = editor(source)
+    v.key('Enter')
+    for (const marker of ['> > - ', '> > ', '> ', '']) {
+      assert.equal(v.text, source + '\n' + marker)
+      assert.equal(v.caret, v.text.length)
+      if (marker) v.key(key)
+    }
+  }
+  for (const quote of ['> ', '>> ', '  > ', '>\t> ', '>']) {
+    const v = editor(quote + 'body')
+    v.key('Enter')
+    assert.equal(v.text, quote + 'body\n' + quote)
+  }
+  const literal = editor('- ~~~md\n  - example')
+  literal.key('Enter')
+  assert.equal(literal.text, '- ~~~md\n  - example\n')
+})
+
 test('Shift+Enter, selected text, thematic rules and literal code use ordinary newlines', () => {
   const nested = editor('- a\n  - nested')
   nested.key('Enter', true)

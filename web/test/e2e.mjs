@@ -402,6 +402,21 @@ try {
     await tab2.keyboard.down('Control'); await tab2.keyboard.press('z'); await tab2.keyboard.up('Control')
   }
 
+  step('leaving a quoted list removes each empty marker in place')
+  await tab2.keyboard.press('Enter')
+  await tab2.keyboard.press('Enter')
+  await tab2.keyboard.type('> - first')
+  const quoted = await editorText(tab2)
+  assert.ok(quoted.endsWith('\n> - first'))
+  for (const marker of ['> - ', '> ', '']) {
+    await tab2.keyboard.press('Enter')
+    assert.equal(await editorText(tab2), quoted + '\n' + marker)
+  }
+  await tab2.keyboard.down('Control'); await tab2.keyboard.press('z'); await tab2.keyboard.up('Control')
+  assert.equal(await editorText(tab2), quoted + '\n> ')
+  await tab2.keyboard.press('Backspace')
+  assert.equal(await editorText(tab2), quoted + '\n')
+
   step('desktop and phone keep tight rows, one deliberate gap, and a visible empty bullet')
   const rows = '- alpha\n- beta\n\n- gamma\n- delta'
   const note = await tab2.evaluate(text => window.omajot.replica.request('create', { text }).note, rows)

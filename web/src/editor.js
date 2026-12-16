@@ -13,7 +13,7 @@ import { defaultKeymap, history, historyKeymap, indentMore, indentLess, insertNe
 // markdownLanguage instead of markdown(): markdown() also wires in
 // @codemirror/lang-html (and through it the CSS and JS modes) for embedded
 // HTML, which notes don't need and which tripled the bundle.
-import { markdownLanguage, deleteMarkupBackward, insertNewlineContinueMarkup } from '@codemirror/lang-markdown'
+import { markdownLanguage } from '@codemirror/lang-markdown'
 import { syntaxHighlighting, HighlightStyle, LanguageSupport, syntaxTree } from '@codemirror/language'
 import { tags as t } from '@lezer/highlight'
 import { OtClient, applyEdit, sequentialEdits } from './patch.js'
@@ -74,18 +74,22 @@ function formatSelection(mark) {
 // CodeMirror's stock Markdown Enter copies loose-list spacing from the first
 // two items, and turns a second empty item into a loose list. The note editors
 // instead continue just this line or remove its empty marker in place.
-function listCommand(operation, quoteCommand, userEvent) {
+function listCommand(operation, userEvent) {
   return view => {
     const { state } = view
     const range = state.selection.main
-    if (!range.empty || state.selection.ranges.length > 1 || inCode(state, range.head, -1)) return false
+    if (!range.empty || state.selection.ranges.length > 1) return false
     const line = state.doc.lineAt(range.head)
     const next = operation(line.text, range.head - line.from)
-    if (!next) return /^\s*>/.test(line.text) && !listPrefix(line.text) && quoteCommand(view)
+    if (!next) return false
+    // Code examples containing markers get a plain line break, including
+    // when the enclosing fence is itself inside a list.
+    if (inCode(state, range.head, -1)) return operation === continueListLine && insertNewline(view)
     const { pos, del, ins } = next.edit
     view.dispatch({
       changes: { from: line.from + pos, to: line.from + pos + del, insert: ins },
       selection: { anchor: line.from + next.caret }, scrollIntoView: true, userEvent,
+      annotations: isolateHistory.of('full'),
     })
     return true
   }
@@ -155,8 +159,8 @@ export class NoteEditor {
         EditorView.lineWrapping,
         new LanguageSupport(markdownLanguage),
         Prec.high(keymap.of([
-          { key: 'Enter', run: listCommand(continueListLine, insertNewlineContinueMarkup, 'input'), shift: insertNewline },
-          { key: 'Backspace', run: listCommand(removeListPrefix, deleteMarkupBackward, 'delete') },
+          { key: 'Enter', run: listCommand(continueListLine, 'input'), shift: insertNewline },
+          { key: 'Backspace', run: listCommand(removeListPrefix, 'delete') },
         ])),
         syntaxHighlighting(highlight),
         hashtags,

@@ -175,6 +175,17 @@ ShellRoot {
         root.check(service.docText(view.selectedNoteId) === "a\n- four\n- five", "paste into fresh marker")
         root.press(Qt.Key_Z, Qt.ControlModifier)
         root.check(service.docText(view.selectedNoteId) === "a\n- ", "undo list paste")
+        root.press(Qt.Key_Backspace)
+        service.applyEdit(view.selectedNoteId, {pos: 2, del: 0, ins: "> - first"})
+        root.press(Qt.Key_End, Qt.ControlModifier)
+        for (var marker of ["> - ", "> ", ""]) {
+          root.press(Qt.Key_Return)
+          root.check(service.docText(view.selectedNoteId) === "a\n> - first\n" + marker, "quoted list exit")
+        }
+        root.press(Qt.Key_Z, Qt.ControlModifier)
+        root.check(service.docText(view.selectedNoteId) === "a\n> - first\n> ", "undo quote exit")
+        root.press(Qt.Key_Backspace)
+        root.check(service.docText(view.selectedNoteId) === "a\n> - first\n", "backspace on empty quote")
         root.temporaryService = service
         temporary.active = true
         temporary.item.selectNote(root.note)

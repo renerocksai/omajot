@@ -28,6 +28,41 @@ test('a Qt list edit only changes its own row, including after a deliberate gap'
   }
 })
 
+test('the Qt editor continues quotes and unwinds quoted bullets one level at a time', () => {
+  for (const exit of [M.continueList, M.backspaceList]) {
+    let text = '> > - first\n> > - '
+    for (const marker of ['> > ', '> ', '']) {
+      const { edit, caret } = exit(text, text.length)
+      text = M.applyEdit(text, edit)
+      assert.equal(text, '> > - first\n' + marker)
+      assert.equal(caret, text.length)
+    }
+  }
+  for (const quote of ['> ', '>> ', '  > ', '>\t> ', '>']) {
+    const text = quote + 'body'
+    assert.equal(M.continueList(text, text.length).edit.ins, '\n' + quote)
+  }
+  const code = '> ~~~md\n> example'
+  assert.equal(M.continueList(code, code.length), null)
+})
+
+test('one undo per marker or paste still groups ordinary typing', () => {
+  const doc = M.newDoc('a', '> - ', 0, 0)
+  for (const t of [1000, 1001]) M.docApplyLocal(doc, M.continueList(doc.text, doc.text.length).edit, t, true)
+  assert.equal(doc.text, '')
+  M.docUndo(doc)
+  assert.equal(doc.text, '> ')
+  M.docUndo(doc)
+  assert.equal(doc.text, '> - ')
+  for (const [pos, ins] of [...'abXcd'].entries()) {
+    M.docApplyLocal(doc, { pos: 4 + pos, del: 0, ins }, 2000 + pos, ins === 'X')
+  }
+  for (const expected of ['abX', 'ab', '']) {
+    M.docUndo(doc)
+    assert.equal(doc.text, '> - ' + expected)
+  }
+})
+
 test('a pasted list replaces just the empty marker, except inside literal code', () => {
   const content = '- a\r\n- b'
   for (const [before, after] of [

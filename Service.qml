@@ -210,7 +210,9 @@ Item {
   function applyEdit(note, edit, caret) {
     var doc = docs[note]
     if (!doc) return -1
-    var out = Model.docApplyLocal(doc, Model.sourceEdit(doc.text, edit), Date.now())
+    // Each command has its own undo step, even when two consecutive
+    // commands delete adjacent markers or a short paste follows typing.
+    var out = Model.docApplyLocal(doc, Model.sourceEdit(doc.text, edit), Date.now(), true)
     if (!out) return -1
     sendEdit(doc, out)
     var where = caret === undefined ? edit.pos + edit.ins.length : caret

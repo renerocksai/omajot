@@ -335,7 +335,7 @@ export function newDoc(note, text, seq, pseq) {
 }
 
 function coalesces(prev, entry, nowMs) {
-  if (!prev || prev.stale || nowMs - prev.at > UNDO_COALESCE_MS) return false
+  if (!prev || prev.stale || prev.isolated || entry.isolated || nowMs - prev.at > UNDO_COALESCE_MS) return false
   const typing = prev.removed === "" && entry.removed === "" && entry.inserted.length >= 1
     && entry.inserted.length <= 2 && prev.inserted.length > 0
     && entry.pos === prev.pos + prev.inserted.length
@@ -346,8 +346,8 @@ function coalesces(prev, entry, nowMs) {
   return typing || erasing
 }
 
-function recordUndo(doc, edit, removed, nowMs) {
-  const entry = { pos: edit.pos, removed: removed, inserted: edit.ins || "", at: nowMs }
+function recordUndo(doc, edit, removed, nowMs, isolated) {
+  const entry = { pos: edit.pos, removed, inserted: edit.ins || "", at: nowMs, isolated }
   const prev = doc.undo.length > 0 ? doc.undo[doc.undo.length - 1] : null
   if (coalesces(prev, entry, nowMs)) {
     if (entry.removed === "") {
@@ -383,10 +383,10 @@ export function docLocalEdit(doc, newText, nowMs, caret) {
 }
 
 // An edit decided by code (list continuation, paste, …) rather than typing.
-export function docApplyLocal(doc, edit, nowMs) {
+export function docApplyLocal(doc, edit, nowMs, isolated = false) {
   if (edit.del === 0 && !(edit.ins && edit.ins.length)) return null
   const removed = doc.text.slice(edit.pos, edit.pos + edit.del)
-  recordUndo(doc, edit, removed, nowMs || 0)
+  recordUndo(doc, edit, removed, nowMs || 0, isolated)
   doc.lastEditAt = nowMs || 0
   return nextEdit(doc, edit)
 }
